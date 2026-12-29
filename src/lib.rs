@@ -47,35 +47,39 @@ pub fn gpu(
     cos: bool,
     device: usize,
 ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
-    use cudarc::{driver::*, nvrtc::*};
-    let count = shape(a, b, d);
-    let dev = CudaDevice::new(device)?;
-    println!("CUDA {} | {}", device, dev.name()?);
-    let ptx = compile_ptx_with_opts(
-        include_str!("search.cu"),
-        CompileOptions {
-            arch: Some("compute_86"),
-            ..Default::default()
-        },
-    )?;
-    dev.load_ptx(ptx, "lab", &["scores"])?;
-    let f = dev.get_func("lab", "scores").ok_or("kernel ausente")?;
-    let x = dev.htod_sync_copy(a)?;
-    let y = dev.htod_sync_copy(b)?;
-    let mut out = dev.alloc_zeros::<f32>(count)?;
-    let cfg = LaunchConfig {
-        grid_dim: (count as u32, 1, 1),
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    // SAFETY: shape bounds all row offsets and grid size. Each block writes one distinct element.
-    unsafe {
-        f.launch(
-            cfg,
-            (&x, &y, &mut out, (b.len() / d) as i32, d as i32, cos as i32),
-        )?;
+    let mut index = GpuIndex::new(b, d, 8, device)?;
+    let mut output = Vec::with_capacity(shape(a, b, d));
+    index.visit(a, cos, |_, scores| output.extend_from_slice(scores))?;
+    Ok(output)
+}
+#[cfg(feature = "gpu")]
+mod resident;
+#[cfg(feature = "gpu")]
+pub use resident::GpuIndex;
+
+pub type LabResult<T> = Result<T, Box<dyn std::error::Error>>;
+/// FP32 base + input and output buffers. Keep 1 GiB free and cap allocations at 8 GiB.
+pub fn capacity(len: usize, d: usize, wanted: usize, free: usize) -> LabResult<usize> {
+    if d == 0 || len == 0 || len > i32::MAX as usize || len % d != 0 || wanted == 0 {
+        return Err("invalid shape or batch".into());
     }
-    Ok(dev.dtoh_sync_copy(&out)?)
+    let n = len / d;
+    let budget = free.saturating_sub(1 << 30).min(8usize << 30) / 4;
+    let cap = (budget.saturating_sub(len) / (d + n))
+        .min(i32::MAX as usize / d.max(n))
+        .min(wanted);
+    if cap == 0 {
+        return Err("insufficient VRAM for base and one query".into());
+    }
+    Ok(cap)
+}
+#[test]
+fn budget() {
+    let reserve = 1 << 30;
+    assert_eq!(capacity(12, 3, 9, reserve + 4 * (12 + 14)).unwrap(), 2);
+    assert!(capacity(12, 3, 1, reserve + 4 * 18).is_err());
+    assert!(capacity(13, 3, 1, usize::MAX).is_err());
+    assert!(capacity(12, 3, 0, usize::MAX).is_err());
 }
 #[test]
 fn matrix() {
