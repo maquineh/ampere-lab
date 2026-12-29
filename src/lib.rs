@@ -118,3 +118,35 @@ fn compile_ampere() {
     .unwrap();
     assert!(p.to_src().contains(".entry scores"));
 }
+
+#[cfg(feature = "gpu")]
+pub mod tensor;
+
+/// Convert finite rows to unit length before rounding to binary16.
+/// Zero rows stay zero. f64 avoids overflow when squaring large f32 values.
+pub fn pack(rows: &[f32], d: usize) -> LabResult<Vec<u16>> {
+    if d == 0 || rows.is_empty() || rows.len() % d != 0 {
+        return Err("invalid rows".into());
+    }
+    let mut packed = Vec::with_capacity(rows.len());
+    for row in rows.chunks_exact(d) {
+        let norm = row
+            .iter()
+            .map(|&x| f64::from(x).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if !norm.is_finite() {
+            return Err("non-finite embedding".into());
+        }
+        packed.extend(row.iter().map(|&x| {
+            half::f16::from_f64(if norm == 0. { 0. } else { x as f64 / norm }).to_bits()
+        }));
+    }
+    Ok(packed)
+}
+#[test]
+fn packing() {
+    assert_eq!(pack(&[3., 4., 0., 0.], 2).unwrap(), [0x38cd, 0x3a66, 0, 0]);
+    assert!(pack(&[f32::NAN], 1).is_err());
+    assert!(pack(&[1.], 2).is_err());
+}

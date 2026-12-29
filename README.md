@@ -1,4 +1,43 @@
-# Ampere Lab 0.2 · RTX 3080 10 GB
+# Ampere Lab 0.3 · RTX 3080 10 GB
+
+Rust + CUDA vector search. The FP16 index keeps normalized embeddings on device, runs cuBLAS GEMM with FP32 accumulation and returns only the best K matches. The original FP32 path remains available.
+
+## Benchmark FP16 no Windows
+
+Instale Rust MSVC x64, Build Tools C++, driver NVIDIA e CUDA Toolkit 12.x com cuBLAS e NVRTC no PATH. Na raiz do projeto execute no PowerShell
+
+    .\benchmark.cmd
+    .\benchmark.cmd 524288 0 32 129 10 20
+
+No Linux com as bibliotecas CUDA disponíveis
+
+    cargo run --release --locked --features gpu --example bench3080 -- 32768 0 32 129 10 20
+
+| Argumento em ordem | Padrão | Intervalo |
+|---|---:|---|
+| Vetores de 768 dimensões | 32768 | 32 a 1000000 |
+| Dispositivo CUDA | 0 | índice lógico |
+| Consultas por stream em cada rodada de lotes | 32 | 1 a 128 |
+| Consultas por chamada | 129 | 1 a 4096 |
+| K | 10 | 1 a 32 |
+| Repetições medidas | 20 | 1 a 10000 |
+
+O programa separa a preparação da base, valida a primeira chamada e executa mais duas para aquecimento. QPS mede consultas por segundo. P50 e P95 medem a chamada inteira com conversão de consultas, transferências, GEMM e seleção. A validação compara até oito consultas com a CPU em FP32. A primeira é idêntica à primeira linha da base. Recall@K informa a fração dos vizinhos de referência recuperados e pode cair com o arredondamento. O teste falha se o erro absoluto de uma pontuação verificada ultrapassar 0,005.
+
+## TensorIndex
+
+Use ampere_lab::tensor::TensorIndex com a feature gpu. Crie o índice com TensorIndex::new(&base, dimensao, k, lote, dispositivo) e reutilize index.search(&consultas). A saída contém K pares (índice, pontuação) por consulta em ordem decrescente, com desempate pelo menor índice. Dimensões múltiplas de 8 até 8192. Linhas nulas ficam zeradas.
+
+- O índice normaliza na CPU antes de converter para FP16. Para 524288 × 768 a base ocupa 768 MiB na GPU, fora buffers e contexto. A entrada em RAM permanece FP32.
+- Dois streams independentes processam até dois lotes simultaneamente. As cópias entre CPU e GPU são síncronas. O tamanho do lote diminui conforme a memória disponível. O planejamento limita buffers a 8 GiB e desconta 1 GiB da memória livre. Bibliotecas podem alocar memória extra.
+- A operação GemmEx solicita o algoritmo Tensor Op com acumulação FP32. A escolha final do kernel cabe à cuBLAS. Para confirmar a atividade dos Tensor Cores, capture a GEMM no NVIDIA Nsight Compute e examine a utilização do pipeline Tensor.
+- Dois passes de redução selecionam os melhores resultados de blocos de 2048 candidatos e depois mesclam os vencedores. Só IDs e pontuações finais voltam ao host.
+
+Para testar empates, último bloco parcial e reutilização na GPU 0
+
+    cargo test --locked --features gpu --lib -- --ignored
+
+## Caminho FP32 da v0.2
 
 No Windows x64 instale o driver NVIDIA, [Rust estável MSVC](https://rustup.rs/) com Build Tools C++ e [CUDA Toolkit 12.x](https://developer.nvidia.com/cuda-toolkit-archive) com NVRTC. Reabra o terminal. A primeira compilação baixa dependências do Cargo.
 

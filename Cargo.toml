@@ -1,8 +1,13 @@
 [package]
 name="ampere-lab"
-version="0.2.0"
+version="0.3.0"
 edition="2021"
 [features]
 gpu=["dep:cudarc"]
 [dependencies]
-cudarc={version="=0.12.1",optional=true,default-features=false,features=["std","driver","nvrtc","cuda-12000"]}
+half="2"
+cudarc={version="=0.12.1",optional=true,default-features=false,features=["std","driver","nvrtc","cuda-12000","cublas"]}
+
+[[example]]
+name="bench3080"
+required-features=["gpu"]
