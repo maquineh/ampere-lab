@@ -1,10 +1,13 @@
 [package]
 name="ampere-lab"
-version="0.3.0"
+version="0.4.0"
 edition="2021"
+default-run="ampere-lab"
 [features]
 gpu=["dep:cudarc"]
 [dependencies]
+serde_json="1"
+rusqlite={version="0.32", features=["bundled"]}
 half="2"
 cudarc={version="=0.12.1",optional=true,default-features=false,features=["std","driver","nvrtc","cuda-12000","cublas"]}
 

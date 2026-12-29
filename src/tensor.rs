@@ -87,7 +87,7 @@ impl TensorIndex {
             });
         }
         dev.synchronize()?;
-        println!(
+        eprintln!(
             "{} | FP16 base {:.2} MiB | batch {batch} | 2 streams",
             dev.name()?,
             n as f64 * d as f64 / 524288.

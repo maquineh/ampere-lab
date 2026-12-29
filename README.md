@@ -1,4 +1,21 @@
-# Ampere Lab 0.3 · RTX 3080 10 GB
+# Ampere Lab 0.4 · RTX 3080 10 GB
+
+Local vector database with a Rust search engine, SQLite persistence, Python REST/gRPC gateway and optional CUDA ranking. See [setup, protocol and benchmark](db/README.md).
+
+## Banco vetorial local
+
+No Windows com Python 3.12, Rust e Build Tools C++, execute no PowerShell
+
+    .\database.cmd
+
+Para habilitar também a opção de busca GPU com CUDA 12 e cuBLAS
+
+    .\database.cmd --features gpu
+
+O script cria um ambiente Python, instala as dependências, compila e inicia os servidores locais. A busca padrão usa IVF-Flat na CPU. O arquivo ampere.sqlite fica no diretório do projeto. Consulte [os exemplos e as limitações](db/README.md) antes de importar dados.
+
+## Biblioteca CUDA da v0.3
+
 
 Rust + CUDA vector search. The FP16 index keeps normalized embeddings on device, runs cuBLAS GEMM with FP32 accumulation and returns only the best K matches. The original FP32 path remains available.
 

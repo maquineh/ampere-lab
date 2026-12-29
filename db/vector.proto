@@ -1,0 +1,6 @@
+syntax = "proto3";
+package ampere;
+import "google/protobuf/struct.proto";
+service Database {
+  rpc Execute(google.protobuf.Struct) returns (google.protobuf.Struct);
+}
