@@ -58,6 +58,9 @@ struct Row {
     code: Vec<u8>,
 }
 struct Index {
+    version: i64,
+    #[cfg(feature = "gpu")]
+    gpu: Option<ampere_lab::tensor::PagedTensorIndex>,
     rows: Vec<Row>,
     centers: Vec<Vec32>,
     lists: Vec<Vec<usize>>,
@@ -65,7 +68,7 @@ struct Index {
     width: usize,
 }
 impl Index {
-    fn load(db: &Connection) -> R<Self> {
+    fn read_rows(db: &Connection) -> R<Vec<Row>> {
         let mut rows = vec![];
         let mut stmt = db.prepare("select id,body from embeddings order by id")?;
         let mut cursor = stmt.query([])?;
@@ -78,9 +81,16 @@ impl Index {
                 code: vec![],
             });
         }
+        Ok(rows)
+    }
+
+    fn build(mut rows: Vec<Row>, version: i64) -> R<Self> {
         let n = rows.len();
         if n == 0 {
             return Ok(Self {
+                version,
+                #[cfg(feature = "gpu")]
+                gpu: None,
                 rows,
                 centers: vec![],
                 lists: vec![],
@@ -116,6 +126,9 @@ impl Index {
                     .collect();
         }
         Ok(Self {
+            version,
+            #[cfg(feature = "gpu")]
+            gpu: None,
             rows,
             centers,
             lists,
@@ -123,7 +136,7 @@ impl Index {
             width,
         })
     }
-    fn search(&self, v: &V) -> R<V> {
+    fn search(&mut self, v: &V) -> R<V> {
         let q = vector(&v["vector"])?;
         let k = number(v, "k", 5, 100)?;
         let probes = number(v, "probes", 4, 64)?;
@@ -163,6 +176,8 @@ impl Index {
                     .iter()
                     .all(|(key, val)| self.rows[i].meta.get(key) == Some(val))
             })
+            // One extra row detects an oversized GPU request without collecting the rest.
+            .take(if mode == "gpu" { 2_000_001 } else { usize::MAX })
             .collect();
         let mut scores: Vec<(usize, f32)> = vec![];
         if mode == "gpu" {
@@ -170,20 +185,22 @@ impl Index {
             return Err("build vector with --features gpu".into());
             #[cfg(feature = "gpu")]
             if !candidates.is_empty() {
-                let data: Vec<_> = candidates
-                    .iter()
-                    .flat_map(|&i| self.rows[i].x.iter().copied())
-                    .collect();
-                let mut index = ampere_lab::tensor::TensorIndex::new(
-                    &data,
-                    q.len(),
-                    k.min(candidates.len()),
-                    1,
-                    0,
-                )?;
-                for (id, s) in index.search(&q)? {
-                    scores.push((*candidates.get(id).ok_or("invalid GPU result")?, s))
+                if candidates.len() > 2_000_000 || k.min(candidates.len()) > 32 {
+                    return Err("GPU supports up to 2M candidates and 32 winners".into());
                 }
+                if self.gpu.is_none() {
+                    self.gpu = Some(ampere_lab::tensor::PagedTensorIndex::new(
+                        self.rows.len(),
+                        q.len(),
+                        0,
+                    )?);
+                }
+                let rows = &self.rows;
+                scores = self
+                    .gpu
+                    .as_mut()
+                    .unwrap()
+                    .search(&q, candidates, k, |i| &rows[i].x)?;
             }
         } else {
             for i in candidates {
@@ -253,7 +270,9 @@ fn execute(db: &mut Connection, cache: &mut Option<Index>, v: V) -> R<V> {
                 )?;
             }
             tx.commit()?;
-            *cache = None;
+            if !items.is_empty() {
+                *cache = None;
+            }
             Ok(json!(items.len()))
         }
         Some("delete") => {
@@ -261,14 +280,24 @@ fn execute(db: &mut Connection, cache: &mut Option<Index>, v: V) -> R<V> {
                 "delete from embeddings where id=?",
                 [v["id"].as_str().ok_or("missing id")?],
             )?;
-            *cache = None;
+            if n > 0 {
+                *cache = None;
+            }
             Ok(json!(n))
         }
         Some("search") => {
-            if cache.is_none() {
-                *cache = Some(Index::load(db)?)
+            // Read the version and rows in the same SQLite snapshot.
+            let tx = db.transaction()?;
+            let version = tx.query_row("pragma data_version", [], |r| r.get(0))?;
+            if cache.as_ref().map(|index| index.version) != Some(version) {
+                *cache = None;
+                let rows = Index::read_rows(&tx)?;
+                tx.commit()?;
+                *cache = Some(Index::build(rows, version)?);
+            } else {
+                tx.commit()?;
             }
-            cache.as_ref().unwrap().search(&v)
+            cache.as_mut().unwrap().search(&v)
         }
         Some("export") => {
             let mut stmt = db.prepare("select body from embeddings order by id")?;
@@ -286,13 +315,7 @@ fn main() -> R<()> {
     let mut db = Connection::open(std::env::args().nth(1).unwrap_or("ampere.sqlite".into()))?;
     db.execute_batch("create table if not exists embeddings(id text primary key,dim integer not null,body text not null);")?;
     let mut cache = None;
-    let mut last = 0;
     for line in io::stdin().lock().lines() {
-        let version: i64 = db.query_row("pragma data_version", [], |r| r.get(0))?;
-        if version != last {
-            cache = None;
-            last = version
-        }
         let result = serde_json::from_str(&line?)
             .map_err(Into::into)
             .and_then(|v| execute(&mut db, &mut cache, v));
