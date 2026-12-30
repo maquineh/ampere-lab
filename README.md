@@ -1,4 +1,8 @@
-# Ampere Lab 0.5 · RTX 3080 10 GB
+# Ampere Lab 0.6 · RTX 3080 10 GB
+
+[Guia da v0.6](V06.md) · [Painel Vue](dashboard/) · [SDKs](sdk/) · [Replicação RustFS](ops/)
+
+A v0.6 acrescenta escopo por tenant e projeto GitLab, embeddings locais, busca híbrida BM25 + cosseno e importação do Graphify. O modo anterior de coleção única continua disponível. Para ativar isolamento, configure AMPERE_PROJECTS antes de iniciar o serviço.
 
 Local vector database with a Rust search engine, SQLite persistence, native REST/gRPC, HNSW, MCP, Keycloak, Prometheus and optional CUDA ranking. See [setup, protocol and benchmark](db/README.md).
 
@@ -17,10 +21,6 @@ Sem KEYCLOAK_ISSUER o script ativa o modo local sem autenticação, acessível p
 - [Servidor Rust, Docker NVIDIA, autenticação, métricas e benchmarks](db/README.md)
 - [Contrato gRPC](db/vector.proto)
 - [Compose com GPU](compose.yaml)
-
-## Busca GPU residente no banco
-
-Com `mode="gpu"`, o processo `vector` mantém a base FP16 e os buffers CUDA para buscas sucessivas no mesmo snapshot do SQLite. Alterar a consulta, o filtro, K ou probes reutiliza a alocação. Se a coleção exceder o orçamento de VRAM, o worker percorre as páginas que contêm candidatos. Consulte o [guia de memória, testes e comparação com FAISS e pgvector](db/README.md).
 
 ## Biblioteca CUDA da v0.3
 

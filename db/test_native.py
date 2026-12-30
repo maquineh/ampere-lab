@@ -21,8 +21,21 @@ jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
 jwk.update(kid="local", alg="RS256")
 
 
+scoped = os.getenv("TEST_PROJECTS") == "1"
+level = 30
+project = {"x-ampere-tenant":"one","x-gitlab-project":"42"} if scoped else {}
+
 class Keys(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.startswith("/api/v4/projects/"):
+            assert self.headers["PRIVATE-TOKEN"] == "mock"
+            if self.path != "/api/v4/projects/42/members/all/91" or not level:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(dict(id=91, state="active", access_level=level)).encode())
+            return
         assert self.path == "/realms/test/protocol/openid-connect/certs"
         self.send_response(200)
         self.end_headers()
@@ -37,6 +50,7 @@ threading.Thread(target=keys.serve_forever, daemon=True).start()
 def token(role="read", **kwargs):
     claims = dict(iss=issuer, sub="user", aud="ampere", exp=int(time.time())+90,
                   typ="Bearer", realm_access={"roles": ["ampere-"+role]})
+    claims.update(ampere_tenant="one", gitlab_user_id="91")
     claims.update(kwargs)
     return "Bearer " + jwt.encode(claims, key, algorithm="RS256", headers={"kid": "local"})
 
@@ -44,7 +58,7 @@ def token(role="read", **kwargs):
 def request(path, body=None, auth=None, expected=200):
     req = urllib.request.Request("http://127.0.0.1:8080/"+path,
                                  data=json.dumps(body).encode() if body else None,
-                                 headers={"Content-Type": "application/json", "Authorization": auth or ""})
+                                 headers={**project, "Content-Type": "application/json", "Authorization": auth or ""})
     try:
         with urllib.request.urlopen(req, timeout=10) as res:
             assert res.status == expected
@@ -58,6 +72,9 @@ with tempfile.TemporaryDirectory() as tmp:
     binary = "target/release/vector" + (".exe" if os.name == "nt" else "")
     env = dict(os.environ, KEYCLOAK_ISSUER=issuer, KEYCLOAK_AUDIENCE="ampere",
                AMPERE_WORKERS="2", AMPERE_BIND="127.0.0.1", AMPERE_DB=str(Path(tmp)/"test.sqlite"))
+    if scoped:
+        env.update(AMPERE_PROJECTS='{"one":[42,43],"two":[42]}', AMPERE_ROOT=tmp,
+                   GITLAB_API=f"http://127.0.0.1:{keys.server_port}/api/v4", GITLAB_READ_TOKEN="mock")
     proc = subprocess.Popen([binary, "--serve"], env=env)
     try:
         for _ in range(100):
@@ -94,7 +111,31 @@ with tempfile.TemporaryDirectory() as tmp:
                 raise AssertionError("anonymous access")
             except grpc.RpcError as exc:
                 assert exc.code() == grpc.StatusCode.UNAUTHENTICATED
-            assert call(body, metadata=(("authorization", read),), timeout=3)["result"][0]["id"] == "item"
+            assert call(body, metadata=(("authorization", read), *project.items()), timeout=3)["result"][0]["id"] == "item"
+        if scoped:
+            project["x-ampere-tenant"]="two"
+            request("search", q, read, 403)
+            assert json.loads(request("search", q, token(ampere_tenant="two")))["result"] == []
+            project["x-ampere-tenant"]="one"
+            project["x-gitlab-project"]="43"
+            request("search", q, read, 403)
+            project["x-gitlab-project"]="42"
+            level = 20
+            request("vectors", data, token("write"), 403)
+            level = 0
+            request("search", q, read, 403)
+            request("mcp", msg, read, 403)
+            level = 30
+            project["x-ampere-tenant"]="two"
+            graph = dict(nodes=[dict(id="a",label="Oracle timeout"),dict(id="b",label="Redis")],
+                         links=[dict(source="a",target="b",relation="calls")])
+            request("graphify", graph, token("write",ampere_tenant="two"))
+            other=token(ampere_tenant="two")
+            rows=json.loads(request("search",dict(text="Oracle timeout",k=1),other))["result"]
+            assert rows[0]["metadata"]["links"][0]["target"]=="b"
+            assert len(json.loads(request("embed",dict(text="Oracle"),other))["result"])==384
+            assert json.loads(request("stats",None,other))["result"]["documents"]==2
+            print("PASS: project isolation, GitLab revocation, Graphify, hybrid search and embeddings")
         print("PASS: RS256/JWKS, role checks, concurrency, metrics, REST, MCP and gRPC")
     finally:
         proc.terminate()

@@ -6,3 +6,10 @@ __pycache__/
 .env
 *.sqlite-*
 *.pem
+node_modules/
+dist/
+collections/
+*.standby
+*.class
+
+*.vec

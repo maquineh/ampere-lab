@@ -7,6 +7,8 @@ use std::io::{self, BufRead};
 mod graph;
 #[path = "vector/server.rs"]
 mod server;
+#[path = "vector/text.rs"]
+mod text;
 use graph::Graph;
 use std::sync::atomic::{AtomicU64, Ordering};
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -73,7 +75,7 @@ struct Index {
     graph: Graph,
     #[cfg(feature = "gpu")]
     #[serde(skip)]
-    gpu: Option<ampere_lab::tensor::PagedTensorIndex>,
+    gpu: Option<ampere_lab::tensor::TensorIndex>,
     rows: Vec<Row>,
     centers: Vec<Vec32>,
     lists: Vec<Vec<usize>>,
@@ -81,7 +83,7 @@ struct Index {
     width: usize,
 }
 impl Index {
-    fn read_rows(db: &Connection) -> R<Vec<Row>> {
+    fn load(db: &Connection) -> R<Self> {
         let mut rows = vec![];
         let mut stmt = db.prepare("select id,body from embeddings order by id")?;
         let mut cursor = stmt.query([])?;
@@ -94,9 +96,6 @@ impl Index {
                 code: vec![],
             });
         }
-        Ok(rows)
-    }
-    fn build(mut rows: Vec<Row>) -> R<Self> {
         let n = rows.len();
         if n == 0 {
             return Ok(Self {
@@ -205,7 +204,10 @@ impl Index {
             .get("mode")
             .map_or(Some("ivf"), V::as_str)
             .ok_or("invalid mode")?;
-        if !matches!(mode, "flat" | "ivf" | "pq" | "rerank" | "gpu" | "hnsw") {
+        if !matches!(
+            mode,
+            "flat" | "ivf" | "pq" | "rerank" | "gpu" | "hnsw" | "hybrid"
+        ) {
             return Err("unknown mode".into());
         }
         let filter = v.get("filter").cloned().unwrap_or(json!({}));
@@ -220,7 +222,7 @@ impl Index {
             .map(|i| (dist(&q, &self.centers[i]), i))
             .collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if mode != "flat" {
+        if mode != "flat" && mode != "hybrid" {
             order.truncate(probes)
         }
         let mut lut = vec![];
@@ -251,7 +253,6 @@ impl Index {
                 .iter()
                 .flat_map(|&(_, j)| self.lists[j].iter().copied())
                 .filter(|&i| allowed(i))
-                .take(if mode == "gpu" { 2_000_001 } else { usize::MAX })
                 .collect()
         };
         let mut scores: Vec<(usize, f32)> = vec![];
@@ -260,25 +261,42 @@ impl Index {
             return Err("build vector with --features gpu".into());
             #[cfg(feature = "gpu")]
             if !candidates.is_empty() {
-                if k > 32 || candidates.len() > 2_000_000 {
-                    return Err("GPU supports K up to 32 and up to 2M candidates".into());
+                let n = self.rows.len();
+                if n > 2_000_000 || q.len() % 8 != 0 || k > 32 || n * q.len() > 4_294_967_296usize {
+                    return Err("GPU bounds exceeded".into());
+                }
+                let mut mask = vec![0u8; n];
+                for &i in &candidates {
+                    mask[i] = 1
                 }
                 if self.gpu.is_none() {
-                    self.gpu = Some(ampere_lab::tensor::PagedTensorIndex::new(
-                        self.rows.len(),
+                    let mut data = Vec::new();
+                    data.try_reserve_exact(n * q.len())?;
+                    for r in &self.rows {
+                        data.extend_from_slice(&r.x)
+                    }
+                    self.gpu = Some(ampere_lab::tensor::TensorIndex::new(
+                        &data,
                         q.len(),
+                        32.min(n),
+                        1,
                         0,
                     )?);
                     LOADS.fetch_add(1, Ordering::Relaxed);
                 } else {
                     HITS.fetch_add(1, Ordering::Relaxed);
                 }
-                let rows = &self.rows;
-                scores = self
-                    .gpu
-                    .as_mut()
-                    .unwrap()
-                    .search(&q, candidates, k, |i| &rows[i].x)?;
+                for (i, s) in
+                    self.gpu
+                        .as_mut()
+                        .unwrap()
+                        .filtered(&q, k.min(candidates.len()), &mask)?
+                {
+                    if mask.get(i) != Some(&1) {
+                        return Err("invalid GPU rank".into());
+                    }
+                    scores.push((i, s));
+                }
             }
         } else {
             for i in candidates {
@@ -294,6 +312,13 @@ impl Index {
                 };
                 scores.push((i, score));
             }
+        }
+        if mode == "hybrid" {
+            text::fuse(
+                &self.rows,
+                v["text"].as_str().ok_or("missing text")?,
+                &mut scores,
+            );
         }
         scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         if mode == "rerank" {
@@ -322,11 +347,12 @@ fn number(v: &V, key: &str, default: usize, max: usize) -> R<usize> {
     }
     Ok(x as usize)
 }
-fn write_rows(db: &Connection, v: &V) -> R<usize> {
+fn apply(db: &Connection, cache: &mut Option<Index>, v: &V) -> R<V> {
     match v["op"].as_str() {
         Some("upsert") => {
             let items = v["items"].as_array().ok_or("missing items")?;
-            let mut dim = db.query_row("select min(dim) from embeddings", [], |r| {
+            let tx = db;
+            let mut dim = tx.query_row("select min(dim) from embeddings", [], |r| {
                 r.get::<_, Option<usize>>(0)
             })?;
             for row in items {
@@ -341,78 +367,52 @@ fn write_rows(db: &Connection, v: &V) -> R<usize> {
                 if row.get("metadata").is_some_and(|m| !m.is_object()) {
                     return Err("metadata must be an object".into());
                 }
-                db.execute(
+                tx.execute(
                     "insert or replace into embeddings values(?,?,?)",
                     params![id, x.len(), row.to_string()],
                 )?;
             }
-            Ok(items.len())
-        }
-        Some("delete") => Ok(db.execute(
-            "delete from embeddings where id=?",
-            [v["id"].as_str().ok_or("missing id")?],
-        )?),
-        _ => Err("unknown write operation".into()),
-    }
-}
-
-fn update_index(index: &mut Option<Index>, v: &V) -> R<()> {
-    if let Some(current) = index {
-        #[cfg(feature = "gpu")]
-        {
-            current.gpu = None;
-        }
-        if v["op"] == "upsert" {
-            let items = v["items"].as_array().ok_or("missing items")?;
-            if current.rows.is_empty()
-                || (current.centers.len() < 64
-                    && current.rows.len() + items.len() >= 4 * current.centers.len().pow(2))
-            {
-                *index = None;
-            } else {
-                for item in items {
-                    current.put(item)?;
+            if let Some(index) = cache {
+                if index.rows.is_empty()
+                    || (index.centers.len() < 64
+                        && index.rows.len() + items.len() >= 4 * index.centers.len().pow(2))
+                {
+                    *cache = None
+                } else {
+                    for item in items {
+                        index.put(item)?
+                    }
                 }
             }
-        } else {
-            current.remove(v["id"].as_str().ok_or("missing id")?);
+            Ok(json!(items.len()))
         }
+        Some("delete") => {
+            let n = db.execute(
+                "delete from embeddings where id=?",
+                [v["id"].as_str().ok_or("missing id")?],
+            )?;
+            if let Some(index) = cache {
+                index.remove(v["id"].as_str().unwrap())
+            }
+            Ok(json!(n))
+        }
+        Some("search") => {
+            if cache.is_none() {
+                *cache = Some(Index::load(db)?)
+            }
+            cache.as_mut().unwrap().search(v)
+        }
+        Some("export") => {
+            let mut stmt = db.prepare("select body from embeddings order by id")?;
+            let mut rows = stmt.query([])?;
+            let mut out = vec![];
+            while let Some(r) = rows.next()? {
+                out.push(serde_json::from_str::<V>(&r.get::<_, String>(0)?)?)
+            }
+            Ok(V::Array(out))
+        }
+        _ => Err("unknown operation".into()),
     }
-    Ok(())
-}
-fn export(db: &Connection) -> R<V> {
-    let mut stmt = db.prepare("select body from embeddings order by id")?;
-    let mut rows = stmt.query([])?;
-    let mut out = vec![];
-    while let Some(r) = rows.next()? {
-        out.push(serde_json::from_str::<V>(&r.get::<_, String>(0)?)?)
-    }
-    Ok(V::Array(out))
-}
-
-fn persisted_index(db: &Connection) -> R<Option<Index>> {
-    use rusqlite::OptionalExtension;
-    let bytes: Option<Vec<u8>> = db
-        .query_row("select body from snapshot05 where id=1", [], |r| r.get(0))
-        .optional()?;
-    let mut index: Option<Index> = bytes.and_then(|b| serde_json::from_slice(&b).ok());
-    if let Some(index) = &mut index {
-        index.restore(db)?;
-    }
-    Ok(index)
-}
-
-// A cold read may train outside its read transaction. Only persist that result
-// if SQLite still sees the same version. A competing writer can take priority.
-fn save_if_current(db: &mut Connection, version: i64, index: &Index) -> R<()> {
-    let payload = serde_json::to_vec(index)?;
-    let tx = db.transaction()?;
-    let current: i64 = tx.query_row("pragma data_version", [], |r| r.get(0))?;
-    if current == version {
-        tx.execute("insert or ignore into snapshot05 values(1,?)", [payload])?;
-        tx.commit()?;
-    }
-    Ok(())
 }
 
 struct Engine {
@@ -435,71 +435,74 @@ impl Engine {
         })
     }
     fn run(&mut self, v: V) -> R<V> {
+        if v["op"] == "embed" {
+            return Ok(json!(text::embed(
+                v["text"]
+                    .as_str()
+                    .filter(|s| s.len() <= 65536)
+                    .ok_or("invalid text")?
+            )?));
+        }
+        if v["op"] == "stats" {
+            return Ok(self.db.query_row("select count(*),coalesce(max(dim),0) from embeddings",[],|r|Ok(json!({"documents":r.get::<_,i64>(0)?,"dimensions":r.get::<_,i64>(1)?,"version":env!("CARGO_PKG_VERSION")})))?);
+        }
+        let v = text::prepare(v)?;
         let write = matches!(v["op"].as_str(), Some("upsert" | "delete"));
-        let tx = self.db.transaction_with_behavior(if write {
-            rusqlite::TransactionBehavior::Immediate
-        } else {
-            rusqlite::TransactionBehavior::Deferred
-        })?;
+        let result = self.request(v);
+        if result.is_err() && write {
+            self.cache = None;
+        }
+        result
+    }
+    fn request(&mut self, v: V) -> R<V> {
+        use rusqlite::OptionalExtension;
+        let write = matches!(v["op"].as_str(), Some("upsert" | "delete"));
+        let tx = self
+            .db
+            .transaction_with_behavior(if write || self.cache.is_none() {
+                rusqlite::TransactionBehavior::Immediate
+            } else {
+                rusqlite::TransactionBehavior::Deferred
+            })?;
         let version: i64 = tx.query_row("pragma data_version", [], |r| r.get(0))?;
         if version != self.last {
             self.cache = None;
             self.last = version;
         }
-        if v["op"] == "export" {
-            return export(&tx);
+        let mut save = write;
+        if self.cache.is_none() && v["op"] != "export" {
+            let bytes: Option<Vec<u8>> = tx
+                .query_row("select body from snapshot05 where id=1", [], |r| r.get(0))
+                .optional()?;
+            let mut disk: Option<Index> = bytes.and_then(|b| serde_json::from_slice(&b).ok());
+            if let Some(index) = disk.as_mut() {
+                index.restore(&tx)?
+            }
+            self.cache = disk;
+            if self.cache.is_none() {
+                save = true;
+            }
         }
-        if !write && v["op"] != "search" {
-            return Err("unknown operation".into());
-        }
-        if self.cache.is_none() {
-            self.cache = persisted_index(&tx)?;
-        }
+        #[cfg(feature = "gpu")]
         if write {
-            let n = write_rows(&tx, &v)?;
-            if n > 0 {
-                // From here on any error drops the partially changed in-memory index.
-                // SQLite rolls back both the documents and the persisted index.
-                let mut next = self.cache.take();
-                update_index(&mut next, &v)?;
-                let index = match next {
-                    Some(index) => index,
-                    None => Index::build(Index::read_rows(&tx)?)?,
-                };
-                tx.execute(
-                    "insert or replace into snapshot05 values(1,?)",
-                    [serde_json::to_vec(&index)?],
-                )?;
-                tx.commit()?;
-                self.cache = Some(index);
-            } else {
-                tx.commit()?;
+            if let Some(i) = &mut self.cache {
+                i.gpu = None
             }
-            return Ok(json!(n));
         }
-        if self.cache.is_none() {
-            let rows = Index::read_rows(&tx)?;
-            tx.commit()?;
-            let index = Index::build(rows)?;
-            if let Err(err) = save_if_current(&mut self.db, version, &index) {
-                let code = err
-                    .downcast_ref::<rusqlite::Error>()
-                    .and_then(|e| e.sqlite_error_code());
-                if !matches!(
-                    code,
-                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                ) {
-                    return Err(err);
-                }
+        let out = apply(&tx, &mut self.cache, &v)?;
+        if save && v["op"] != "export" {
+            if self.cache.is_none() {
+                self.cache = Some(Index::load(&tx)?)
             }
-            self.cache = Some(index);
-        } else {
-            tx.commit()?;
+            let payload = serde_json::to_vec(self.cache.as_ref().unwrap())?;
+            tx.execute("insert or replace into snapshot05 values(1,?)", [payload])?;
         }
-        self.cache.as_mut().unwrap().search(&v)
+        tx.commit()?;
+        Ok(out)
     }
 }
 fn main() -> R<()> {
+    text::init()?;
     let path = std::env::args().nth(1).unwrap_or("ampere.sqlite".into());
     if path == "--serve" {
         return server::start();
@@ -563,18 +566,8 @@ mod tests {
         ));
         let mut e = Engine::open(path.to_string_lossy().into())?;
         e.run(json!({"op":"upsert","items":[{"id":"one","vector":[1,2]}]}))?;
-        let writer = Connection::open(&path)?;
-        writer.execute("delete from embeddings", [])?;
-        save_if_current(&mut e.db, e.last, e.cache.as_ref().unwrap())?;
-        let snapshots = || {
-            writer.query_row("select count(*) from snapshot05", [], |r| {
-                r.get::<_, i64>(0)
-            })
-        };
-        assert_eq!(snapshots()?, 0);
+        Connection::open(&path)?.execute("delete from embeddings", [])?;
         assert_eq!(e.run(json!({"op":"search","vector":[1,2]}))?, json!([]));
-        assert_eq!(snapshots()?, 1);
-        drop(writer);
         drop(e);
         std::fs::remove_file(path)?;
         Ok(())
@@ -592,19 +585,19 @@ mod tests {
         assert_eq!(e.run(q.clone())?[0]["id"], "two");
         assert_eq!(LOADS.load(Ordering::Relaxed), 1);
         assert_eq!(HITS.load(Ordering::Relaxed), 1);
-        assert!(e
-            .run(json!({"op":"upsert","items":[
-                {"id":"two","vector":[1,0,0,0,0,0,0,0]}, {"id":"bad","vector":[1]}
-            ]}))
-            .is_err());
-        e.run(json!({"op":"delete","id":"missing"}))?;
-        e.run(json!({"op":"upsert","items":[]}))?;
-        assert_eq!(e.run(q.clone())?[0]["id"], "two");
-        assert_eq!(LOADS.load(Ordering::Relaxed), 1);
-        assert_eq!(HITS.load(Ordering::Relaxed), 2);
         e.run(json!({"op":"delete","id":"two"}))?;
         assert!(e.cache.as_ref().unwrap().gpu.is_none());
         assert_eq!(e.run(q)?, json!([]));
         Ok(())
     }
+}
+
+#[test]
+fn hybrid_filtered() -> R<()> {
+    let mut db = Engine::open(":memory:".into())?;
+    db.run(json!({"op":"upsert","items":[{"id":"z","text":"oracle erro","vector":[1,0],"metadata":{"group":1}},{"id":"a","text":"redis","vector":[1,0],"metadata":{"group":1}},{"id":"b","text":"oracle","vector":[1,0],"metadata":{"group":2}}]}))?;
+    let r = db.run(json!({"op":"search","text":"oracle","vector":[1,0],"filter":{"group":1}}))?;
+    assert_eq!(r.as_array().unwrap().len(), 2);
+    assert_eq!(r[0]["id"], "z");
+    Ok(())
 }

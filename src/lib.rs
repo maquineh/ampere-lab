@@ -150,3 +150,4 @@ fn packing() {
     assert!(pack(&[f32::NAN], 1).is_err());
     assert!(pack(&[1.], 2).is_err());
 }
+pub mod client;
