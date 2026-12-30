@@ -4,9 +4,9 @@ use std::collections::HashMap;
 pub(super) struct Policy {
     projects: HashMap<String, Vec<u64>>,
     root: std::path::PathBuf,
-    api: String,
-    token: String,
-    client: reqwest::Client,
+    pub(super) api: String,
+    pub(super) token: String,
+    pub(super) client: reqwest::Client,
 }
 impl Policy {
     pub(super) fn load(bind: IpAddr, authenticated: bool) -> R<Option<Arc<Self>>> {
@@ -102,7 +102,9 @@ impl Policy {
             .json::<V>()
             .await
             .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
-        let minimum = if matches!(op, "upsert" | "delete" | "graphify") {
+        let minimum = if op == "sync" {
+            40
+        } else if matches!(op, "upsert" | "delete" | "graphify") {
             30
         } else {
             20

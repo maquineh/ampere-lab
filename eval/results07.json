@@ -1,0 +1,182 @@
+{
+  "hash384": [
+    {
+      "mode": "flat",
+      "style": "literal",
+      "top1": 12,
+      "top3": 12,
+      "total": 12,
+      "mrr3": 1.0,
+      "ranks": {
+        "oracle": 1,
+        "logout": 1,
+        "cache": 1,
+        "ci": 1,
+        "queue": 1,
+        "gpu": 1,
+        "access": 1,
+        "proxy": 1,
+        "migration": 1,
+        "mail": 1,
+        "storage": 1,
+        "jwt": 1
+      }
+    },
+    {
+      "mode": "flat",
+      "style": "paraphrase",
+      "top1": 1,
+      "top3": 2,
+      "total": 12,
+      "mrr3": 0.1111,
+      "ranks": {
+        "oracle": null,
+        "logout": null,
+        "cache": 3,
+        "ci": null,
+        "queue": null,
+        "gpu": 1,
+        "access": null,
+        "proxy": null,
+        "migration": null,
+        "mail": null,
+        "storage": null,
+        "jwt": null
+      }
+    },
+    {
+      "mode": "hybrid",
+      "style": "literal",
+      "top1": 12,
+      "top3": 12,
+      "total": 12,
+      "mrr3": 1.0,
+      "ranks": {
+        "oracle": 1,
+        "logout": 1,
+        "cache": 1,
+        "ci": 1,
+        "queue": 1,
+        "gpu": 1,
+        "access": 1,
+        "proxy": 1,
+        "migration": 1,
+        "mail": 1,
+        "storage": 1,
+        "jwt": 1
+      }
+    },
+    {
+      "mode": "hybrid",
+      "style": "paraphrase",
+      "top1": 0,
+      "top3": 2,
+      "total": 12,
+      "mrr3": 0.0694,
+      "ranks": {
+        "oracle": null,
+        "logout": null,
+        "cache": 3,
+        "ci": null,
+        "queue": null,
+        "gpu": 2,
+        "access": null,
+        "proxy": null,
+        "migration": null,
+        "mail": null,
+        "storage": null,
+        "jwt": null
+      }
+    }
+  ],
+  "onnx_cpu_int8": [
+    {
+      "mode": "flat",
+      "style": "literal",
+      "top1": 12,
+      "top3": 12,
+      "total": 12,
+      "mrr3": 1.0,
+      "ranks": {
+        "oracle": 1,
+        "logout": 1,
+        "cache": 1,
+        "ci": 1,
+        "queue": 1,
+        "gpu": 1,
+        "access": 1,
+        "proxy": 1,
+        "migration": 1,
+        "mail": 1,
+        "storage": 1,
+        "jwt": 1
+      }
+    },
+    {
+      "mode": "flat",
+      "style": "paraphrase",
+      "top1": 4,
+      "top3": 6,
+      "total": 12,
+      "mrr3": 0.4028,
+      "ranks": {
+        "oracle": 1,
+        "logout": null,
+        "cache": 3,
+        "ci": 2,
+        "queue": 1,
+        "gpu": null,
+        "access": null,
+        "proxy": null,
+        "migration": null,
+        "mail": 1,
+        "storage": null,
+        "jwt": 1
+      }
+    },
+    {
+      "mode": "hybrid",
+      "style": "literal",
+      "top1": 12,
+      "top3": 12,
+      "total": 12,
+      "mrr3": 1.0,
+      "ranks": {
+        "oracle": 1,
+        "logout": 1,
+        "cache": 1,
+        "ci": 1,
+        "queue": 1,
+        "gpu": 1,
+        "access": 1,
+        "proxy": 1,
+        "migration": 1,
+        "mail": 1,
+        "storage": 1,
+        "jwt": 1
+      }
+    },
+    {
+      "mode": "hybrid",
+      "style": "paraphrase",
+      "top1": 3,
+      "top3": 4,
+      "total": 12,
+      "mrr3": 0.2917,
+      "ranks": {
+        "oracle": null,
+        "logout": null,
+        "cache": null,
+        "ci": null,
+        "queue": 1,
+        "gpu": 2,
+        "access": null,
+        "proxy": null,
+        "migration": null,
+        "mail": 1,
+        "storage": null,
+        "jwt": 1
+      }
+    }
+  ]
+}

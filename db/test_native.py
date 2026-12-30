@@ -25,11 +25,35 @@ scoped = os.getenv("TEST_PROJECTS") == "1"
 level = 30
 project = {"x-ampere-tenant":"one","x-gitlab-project":"42"} if scoped else {}
 
+revision = 'a'*40
+tree = {'old.rs':'1'*40, 'stable.md':'2'*40, '.env':'3'*40}
+reads = []
+revoked = False
+advance = False
+
 class Keys(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/v4/projects/"):
             assert self.headers["PRIVATE-TOKEN"] == "mock"
-            if self.path != "/api/v4/projects/42/members/all/91" or not level:
+            global revision
+            if self.path.startswith("/api/v4/projects/44/repository/"):
+                if "/branches/main" in self.path:
+                    payload=json.dumps({"commit":{"id":revision}}).encode()
+                elif "/tree?" in self.path:
+                    assert "ref="+revision in self.path
+                    payload=json.dumps([dict(type="blob", path=k, id=v, mode="100644") for k,v in tree.items()]).encode()
+                else:
+                    blob=self.path.split("/")[-2]
+                    reads.append(blob)
+                    payload={"1":"let obsolete = 1;", "2":"Oracle JDBC timeout", "4":"let new_version = 2;"}[blob[0]].encode()
+                    if advance:
+                        revision="d"*40
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            allowed = [42,44] if revoked else [42,44,45]
+            if self.path not in [f"/api/v4/projects/{i}/members/all/91" for i in allowed] or not level:
                 self.send_error(404)
                 return
             self.send_response(200)
@@ -69,11 +93,11 @@ def request(path, body=None, auth=None, expected=200):
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    binary = "target/release/vector" + (".exe" if os.name == "nt" else "")
+    binary = os.getenv("TEST_BINARY","target/release/vector") + (".exe" if os.name == "nt" else "")
     env = dict(os.environ, KEYCLOAK_ISSUER=issuer, KEYCLOAK_AUDIENCE="ampere",
                AMPERE_WORKERS="2", AMPERE_BIND="127.0.0.1", AMPERE_DB=str(Path(tmp)/"test.sqlite"))
     if scoped:
-        env.update(AMPERE_PROJECTS='{"one":[42,43],"two":[42]}', AMPERE_ROOT=tmp,
+        env.update(AMPERE_PROJECTS='{"one":[42,43,44,45],"two":[42]}', AMPERE_ROOT=tmp, AMPERE_GIT_REFS='{"one:44":"main"}',
                    GITLAB_API=f"http://127.0.0.1:{keys.server_port}/api/v4", GITLAB_READ_TOKEN="mock")
     proc = subprocess.Popen([binary, "--serve"], env=env)
     try:
@@ -136,6 +160,48 @@ with tempfile.TemporaryDirectory() as tmp:
             assert len(json.loads(request("embed",dict(text="Oracle"),other))["result"])==384
             assert json.loads(request("stats",None,other))["result"]["documents"]==2
             print("PASS: project isolation, GitLab revocation, Graphify, hybrid search and embeddings")
+            project.update({"x-ampere-tenant":"one","x-gitlab-project":"44"})
+            indexer=token("index")
+            request("gitlab/sync", {"sync":True}, indexer,403)
+            level=40
+            def sync():
+                return json.loads(request("gitlab/sync", {"sync":True}, indexer))["result"]
+            assert sync()["upserted"]==2 and len(reads)==2
+            assert sync()["unchanged"] and len(reads)==2
+            revision="b"*40
+            del tree["old.rs"]
+            tree["new.rs"]="4"*40
+            change=sync()
+            assert change["removed"]==1 and change["upserted"]==1 and len(reads)==3
+            revision="c"*40
+            advance=True
+            tree["new.rs"]="1"*40
+            request("gitlab/sync",{"sync":True},indexer,409)
+            project["x-gitlab-project"]="45"
+            request("vectors",{"items":[{"id":"redis","text":"redis worker"}]},token("write"))
+            multi=dict(text="Oracle timeout",projects=[44,45,44],k=5)
+            hits=json.loads(request("search",multi,read))["result"]
+            assert len(hits)==3 and {x["project"] for x in hits}=={44,45}
+            assert any(x["metadata"].get("sha")=="b"*40 for x in hits)
+            assert not any("obsolete" in x["metadata"]["text"] for x in hits)
+            project["x-gitlab-project"]="44"
+            msg["params"]["arguments"]=multi
+            assert "redis" in request("mcp",msg,read)
+            with grpc.insecure_channel("127.0.0.1:50051") as channel:
+                call=channel.unary_unary("/ampere.Database/Execute",request_serializer=Struct.SerializeToString,response_deserializer=Struct.FromString)
+                body=Struct()
+                body.update(dict(multi,op="search"))
+                assert len(call(body,metadata=(("authorization",read),*project.items()),timeout=5)["result"])==3
+                revoked=True
+                try:
+                    call(body,metadata=(("authorization",read),*project.items()),timeout=5)
+                    raise AssertionError("revoked project")
+                except grpc.RpcError as exc:
+                    assert exc.code()==grpc.StatusCode.PERMISSION_DENIED
+            request("search",multi,read,403)
+            request("mcp",msg,read,403)
+            request("search",multi,other,403)
+            print("PASS: incremental sync, SHA race, deletion and federated access revocation")
         print("PASS: RS256/JWKS, role checks, concurrency, metrics, REST, MCP and gRPC")
     finally:
         proc.terminate()

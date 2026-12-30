@@ -12,7 +12,12 @@ fn page_capacity(rows: usize, d: usize, free: usize) -> LabResult<usize> {
     if rows == 0 || !(8..=8192).contains(&d) || d % 8 != 0 {
         return Err("GPU requires nonempty rows of dimension 8..8192 divisible by 8".into());
     }
-    let budget = free.saturating_sub(1 << 30).min(8usize << 30);
+    let cap = if std::env::var("AMPERE_ONNX_DEVICE").as_deref() == Ok("cuda") {
+        6usize
+    } else {
+        8
+    };
+    let budget = free.saturating_sub(1 << 30).min(cap << 30);
     let bytes = |n: usize| 2 * n * d + 2 * d + 8 * n + 8 * MAX_K.min(n) * (1 + n.div_ceil(2048));
     let (mut lo, mut hi) = (0, rows.min(MAX_ROWS));
     while lo < hi {

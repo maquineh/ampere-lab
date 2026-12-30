@@ -67,14 +67,56 @@ impl Vocabulary {
         vector(&json!(x)).map_err(|_| "no usable terms in local vocabulary".into())
     }
 }
+static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+pub(super) fn profile() -> &'static str {
+    PROFILE.get().map(String::as_str).unwrap_or("hash384-v1")
+}
+fn fingerprint(file: &str) -> R<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    io::copy(&mut std::fs::File::open(file)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
 pub(super) fn init() -> R<()> {
+    let device = std::env::var("AMPERE_ONNX_DEVICE").unwrap_or("cpu".into());
+    if !matches!(device.as_str(), "cpu" | "cuda") {
+        return Err("invalid ONNX device".into());
+    }
+    if let Ok(file) = std::env::var("AMPERE_ONNX_MODEL") {
+        if std::env::var_os("AMPERE_WORD_VECTORS").is_some() {
+            return Err("select one model".into());
+        }
+        let tokenizer = std::env::var("AMPERE_TOKENIZER")?;
+        PROFILE
+            .set(format!(
+                "onnx-mean128-v1:{}:{}",
+                fingerprint(&file)?,
+                fingerprint(&tokenizer)?
+            ))
+            .unwrap();
+        #[cfg(feature = "neural")]
+        return neural::init(&file, &tokenizer, device == "cuda");
+        #[cfg(not(feature = "neural"))]
+        return Err("build with --features neural".into());
+    }
+    if device == "cuda" || std::env::var_os("AMPERE_TOKENIZER").is_some() {
+        return Err("missing AMPERE_ONNX_MODEL".into());
+    }
+
     if let Some(file) = std::env::var_os("AMPERE_WORD_VECTORS") {
+        PROFILE
+            .set(fingerprint(file.to_str().ok_or("path")?)?)
+            .unwrap();
         let model = Vocabulary::load(io::BufReader::new(std::fs::File::open(file)?))?;
         MODEL.set(model).map_err(|_| "model already loaded")?;
     }
     Ok(())
 }
 pub(super) fn embed(text: &str) -> R<Vec32> {
+    #[cfg(feature = "neural")]
+    if let Some(x) = neural::encode(text)? {
+        return Ok(x);
+    }
     if let Some(model) = MODEL.get() {
         return model.encode(text);
     }
