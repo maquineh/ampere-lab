@@ -482,6 +482,23 @@ impl Engine {
                     .ok_or("invalid text")?
             )?));
         }
+        if v["op"] == "git_context" {
+            let mut q=self.db.prepare("select json_extract(body,'$.metadata'),rev from embeddings cross join git_state where id glob 'git:*' order by id")?;
+            let mut rows = q.query([])?;
+            let mut out = Vec::new();
+            let mut size = 0;
+            while let Some(r) = rows.next()? {
+                let raw: String = r.get(0)?;
+                size += raw.len();
+                if size > 8 * 1024 * 1024 || out.len() >= 20000 {
+                    return Err("context limit".into());
+                }
+                let mut m: V = serde_json::from_str(&raw)?;
+                m["revision"] = json!(r.get::<_, String>(1)?);
+                out.push(m);
+            }
+            return Ok(V::Array(out));
+        }
         if v["op"] == "stats" {
             return Ok(self.db.query_row("select count(*),coalesce(max(dim),0) from embeddings",[],|r|Ok(json!({"documents":r.get::<_,i64>(0)?,"dimensions":r.get::<_,i64>(1)?,"encoder":text::profile(),"version":env!("CARGO_PKG_VERSION")})))?);
         }

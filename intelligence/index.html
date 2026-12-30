@@ -1,0 +1,22 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ampere Lab · Monitor</title>
+<style>
+*{box-sizing:border-box}body{margin:7vh auto;padding:0 5%;max-width:1140px;background:#0c141b;color:#eef7f8;font:16px system-ui}header,form{display:flex;align-items:center;gap:14px;flex-wrap:wrap}header{justify-content:space-between}small,output{color:#86dec7}h1{font-size:clamp(28px,5vw,52px);letter-spacing:-.04em}input,button,article{padding:16px;border-radius:12px;background:#15232f;color:inherit;border:1px solid #2b4250;font:inherit}input{flex:1;min-width:160px}button{background:#95ecd0;color:#10202a;font-weight:bold;cursor:pointer}section{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));margin:24px 0}article{padding:24px;color:#adc1ca}strong{display:block;margin-top:12px;color:white;font:600 27px system-ui}progress{width:100%;accent-color:#86dec7;margin-top:14px}p{color:#adc1ca;line-height:1.6}
+</style>
+<header><small>AMPERE LAB　 /　 0.8</small><output id="statusLine">Aguardando conexão</output></header>
+<h1>Desempenho e GPU</h1>
+<form><input type="password" aria-label="Token de métricas" placeholder="Token Keycloak com ampere-metrics" autocomplete="off" required><button>Monitorar</button><button type="button" id="stop">Parar</button></form>
+<section></section><p>Atualização a cada 5 segundos. A VRAM e a utilização incluem todos os processos da GPU 0. A latência média considera as consultas desde a inicialização do serviço Rust.</p>
+<script>
+const $=s=>document.querySelector(s),grid=$('section'),statusLine=$('output');
+let timer,epoch=0;
+function clear(){epoch++;clearTimeout(timer);grid.replaceChildren();statusLine.textContent='Desconectado'}
+$('#stop').onclick=()=>{clear();$('input').value=''};
+function card(label,value,pct){const el=document.createElement('article'),v=document.createElement('strong');el.textContent=label;v.textContent=value;el.append(v);if(pct!=null){let bar=document.createElement('progress');bar.max=100;bar.value=pct;el.append(bar)}grid.append(el)}
+$('form').onsubmit=e=>{e.preventDefault();clear();const key=$('input').value.trim(),id=epoch;$('input').value='';
+async function refresh(){try{let r=await fetch('/monitor',{headers:{Authorization:'Bearer '+key},cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);let m=await r.json();if(id!==epoch)return;grid.replaceChildren();let g=m.gpu,n=m.ampere_requests_total;
+card('VRAM',g?g[0]+' / '+g[1]+' MiB':'Indisponível',g?100*g[0]/g[1]:null);
+card('GPU 0',g?g[2]+'%':'Indisponível',g?.[2]);card('Consultas',n);card('Latência média',n?(m.ampere_duration_microseconds_total/n/1000).toFixed(2)+' ms':'—');card('Acertos no cache GPU',m.ampere_gpu_hits_total);card('Cargas na GPU',m.ampere_gpu_loads_total);card('Erros',m.ampere_errors_total);card('Acessos negados',m.ampere_denied_total);
+statusLine.textContent='Atualizado às '+new Date().toLocaleTimeString();timer=setTimeout(refresh,5000)
+}catch(err){if(id===epoch){clear();statusLine.textContent='Falha na coleta · '+err.message}}}refresh()};
+</script></html>

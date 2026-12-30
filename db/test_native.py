@@ -45,7 +45,7 @@ class Keys(http.server.BaseHTTPRequestHandler):
                 else:
                     blob=self.path.split("/")[-2]
                     reads.append(blob)
-                    payload={"1":"let obsolete = 1;", "2":"Oracle JDBC timeout", "4":"let new_version = 2;"}[blob[0]].encode()
+                    payload={"1":"let obsolete = 1;", "2":"Oracle JDBC timeout", "4":"pub fn new_version() -> i32 { 2 }"}[blob[0]].encode()
                     if advance:
                         revision="d"*40
                 self.send_response(200)
@@ -179,6 +179,19 @@ with tempfile.TemporaryDirectory() as tmp:
             request("gitlab/sync",{"sync":True},indexer,409)
             project["x-gitlab-project"]="45"
             request("vectors",{"items":[{"id":"redis","text":"redis worker"}]},token("write"))
+            project["x-gitlab-project"]="44"
+            ctx=json.loads(request("gitlab/context",None,read))["result"]
+            assert ctx and all(row["revision"] and row["text"] for row in ctx)
+            if os.getenv("TEST_INTELLIGENCE")=="1":
+                from intelligence.app import app
+                from starlette.testclient import TestClient
+                with TestClient(app) as client:
+                    result=client.post("/rank",headers={"Authorization":read,"X-Ampere-Tenant":"one"},
+                        json={"text":"new_version","projects":[44,45]})
+                    assert result.status_code==200,result.text
+                    source=result.json()["sources"][0]
+                    assert source["name"]=="new_version" and source["sha"]=="b"*40
+                    print("PASS: authorized Rust + Tree-sitter + ONNX reranking")
             multi=dict(text="Oracle timeout",projects=[44,45,44],k=5)
             hits=json.loads(request("search",multi,read))["result"]
             assert len(hits)==3 and {x["project"] for x in hits}=={44,45}
@@ -198,6 +211,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     raise AssertionError("revoked project")
                 except grpc.RpcError as exc:
                     assert exc.code()==grpc.StatusCode.PERMISSION_DENIED
+            project["x-gitlab-project"]="45"
+            request("gitlab/context",None,read,403)
             request("search",multi,read,403)
             request("mcp",msg,read,403)
             request("search",multi,other,403)
