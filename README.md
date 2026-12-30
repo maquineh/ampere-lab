@@ -1,4 +1,6 @@
-# Ampere Lab 0.6 · RTX 3080 10 GB
+# Ampere Lab 0.7 · RTX 3080 10 GB
+
+**[v0.7 · MiniLM ONNX, CUDA, sincronização GitLab e busca federada](V07.md)** — No Windows use `neural.cmd cpu` ou `neural.cmd cuda`. Os comandos antigos abaixo usam hashing por padrão.
 
 [Guia da v0.6](V06.md) · [Painel Vue](dashboard/) · [SDKs](sdk/) · [Replicação RustFS](ops/)
 

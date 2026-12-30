@@ -4,7 +4,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY db/vector.proto db/vector.proto
 COPY examples examples
 COPY src src
-RUN cargo build --release --locked --features gpu --bin vector
+RUN cargo build --release --locked --features gpu,onnx-cuda --bin vector
 
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04
 RUN mkdir /data && chown 10001:10001 /data

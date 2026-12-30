@@ -21,6 +21,8 @@ mod pb {
 use pb::database_server::{Database, DatabaseServer};
 #[path = "scope.rs"]
 mod scope;
+#[path = "sync.rs"]
+mod sync;
 use scope::Policy;
 type Job = (Option<String>, V, oneshot::Sender<Result<V, String>>);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -99,6 +101,7 @@ impl App {
         let role = match op {
             "search" | "stats" | "embed" => "ampere-read",
             "metrics" => "ampere-metrics",
+            "sync" => "ampere-index",
             "graphify" | "upsert" | "delete" => "ampere-write",
             _ => return Err(Code::BAD_REQUEST),
         };
@@ -119,6 +122,70 @@ impl App {
             return result;
         }
         Ok(None)
+    }
+    async fn federated(&self, h: &HeaderMap, mut v: V) -> Result<V, Code> {
+        if self.policy.is_none() {
+            return Err(Code::FORBIDDEN);
+        }
+        let ids = v["projects"]
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 12)
+            .ok_or(Code::BAD_REQUEST)?;
+        let k = number(&v, "k", 5, 32).map_err(|_| Code::BAD_REQUEST)?;
+        let mut scopes = vec![];
+        for id in ids {
+            let id = id
+                .as_f64()
+                .filter(|i| i.fract() == 0. && *i > 0. && *i < 9007199254740992.)
+                .ok_or(Code::BAD_REQUEST)? as u64;
+            if scopes.iter().any(|(p, _, _)| *p == id) {
+                continue;
+            }
+            let mut headers = h.clone();
+            headers.insert("x-gitlab-project", id.to_string().parse().unwrap());
+            let file = self
+                .allow(&headers, "search")
+                .await?
+                .ok_or(Code::FORBIDDEN)?;
+            scopes.push((id, file, headers));
+        }
+        v["op"] = json!("search");
+        if v.get("mode").is_none() {
+            v["mode"] = json!("flat")
+        }
+        if !matches!(v["mode"].as_str(), Some("flat" | "gpu" | "hnsw")) {
+            return Err(Code::BAD_REQUEST);
+        }
+        if v.get("vector").is_none() {
+            let body = json!({"op":"embed","text":v["text"]});
+            v["vector"] = self
+                .query(Some(scopes[0].1.clone()), body)
+                .await
+                .map_err(|_| Code::BAD_REQUEST)?;
+        }
+        let mut hits = vec![];
+        for (id, file, _) in &scopes {
+            let rows = self
+                .query(Some(file.clone()), v.clone())
+                .await
+                .map_err(|_| Code::CONFLICT)?;
+            for row in rows.as_array().ok_or(Code::INTERNAL_SERVER_ERROR)? {
+                let mut hit = row.clone();
+                hit["project"] = json!(id);
+                hits.push(hit)
+            }
+        }
+        for (_, _, headers) in scopes {
+            self.allow(&headers, "search").await?;
+        }
+        hits.sort_by(|a, b| {
+            b["score"]
+                .as_f64()
+                .unwrap_or(-2.)
+                .total_cmp(&a["score"].as_f64().unwrap_or(-2.))
+        });
+        hits.truncate(k);
+        Ok(V::Array(hits))
     }
     async fn query(&self, scope: Option<String>, v: V) -> Result<V, String> {
         let start = Instant::now();
@@ -147,6 +214,12 @@ fn bearer(h: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 async fn rest(a: App, h: HeaderMap, mut v: V, op: &str) -> Response {
+    if op == "search" && v.get("projects").is_some() {
+        return match a.federated(&h, v).await {
+            Ok(r) => Json(json!({"result":r})).into_response(),
+            Err(c) => c.into_response(),
+        };
+    }
     let scope = match a.allow(&h, op).await {
         Ok(p) => p,
         Err(c) => return c.into_response(),
@@ -210,7 +283,7 @@ async fn mcp(State(a): State<App>, h: HeaderMap, Json(v): Json<V>) -> Response {
         Some("notifications/initialized") => return Code::ACCEPTED.into_response(),
         Some("ping") => json!({}),
         Some("tools/list") => {
-            json!({"tools":[{"name":"vector_search","description":"Search normalized embeddings by cosine similarity","inputSchema":{"type":"object","anyOf":[{"required":["vector"]},{"required":["text"]}],"properties":{"text":{"type":"string"},"vector":{"type":"array","items":{"type":"number"}},"mode":{"type":"string"},"filter":{"type":"object"},"k":{"type":"integer"},"ef":{"type":"integer"},"probes":{"type":"integer"}}}}]})
+            json!({"tools":[{"name":"vector_search","description":"Search normalized embeddings by cosine similarity","inputSchema":{"type":"object","anyOf":[{"required":["vector"]},{"required":["text"]}],"properties":{"projects":{"type":"array","items":{"type":"integer"}},"text":{"type":"string"},"vector":{"type":"array","items":{"type":"number"}},"mode":{"type":"string"},"filter":{"type":"object"},"k":{"type":"integer"},"ef":{"type":"integer"},"probes":{"type":"integer"}}}}]})
         }
         Some("tools/call") => {
             let mut args = v["params"]["arguments"].clone();
@@ -218,7 +291,15 @@ async fn mcp(State(a): State<App>, h: HeaderMap, Json(v): Json<V>) -> Response {
                 return err(-32602, "Invalid tool arguments");
             }
             args["op"] = json!("search");
-            let (text, bad) = match a.query(scope, args).await {
+            let r = if args.get("projects").is_some() {
+                match a.federated(&h, args).await {
+                    Ok(r) => Ok(r),
+                    Err(c) => return c.into_response(),
+                }
+            } else {
+                a.query(scope, args).await
+            };
+            let (text, bad) = match r {
                 Ok(r) => (r.to_string(), false),
                 Err(e) => (e, true),
             };
@@ -266,6 +347,15 @@ impl Database for App {
         let v = from_pb(Value {
             kind: Some(Kind::StructValue(req.into_inner())),
         });
+        if v["op"] == "search" && v.get("projects").is_some() {
+            let result = self
+                .federated(&headers, v)
+                .await
+                .map_err(|_| tonic::Status::permission_denied("federated request rejected"))?;
+            return Ok(tonic::Response::new(Struct {
+                fields: [("result".into(), to_pb(result))].into(),
+            }));
+        }
         let scope = self
             .allow(&headers, v["op"].as_str().unwrap_or(""))
             .await
@@ -385,6 +475,7 @@ pub(super) async fn start() -> R<()> {
             post(|State(a), h: HeaderMap, Json(v): Json<V>| rest(a, h, v, "graphify")),
         )
         .route("/metrics", get(metrics))
+        .route("/gitlab/sync", post(sync::endpoint))
         .route("/mcp", post(mcp))
         .route(
             "/search",

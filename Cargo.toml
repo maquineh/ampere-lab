@@ -1,11 +1,16 @@
 [package]
 name="ampere-lab"
-version="0.6.0"
+version="0.7.0"
 edition="2021"
 default-run="ampere-lab"
 [features]
+neural=["dep:ort","dep:tokenizers"]
+onnx-cuda=["neural","ort/cuda"]
 gpu=["dep:cudarc"]
 [dependencies]
+ort={version="=2.0.0-rc.10",optional=true,default-features=false,features=["std","load-dynamic"]}
+tokenizers={version="0.21",optional=true,default-features=false,features=["fancy-regex"]}
+sha2="0.10"
 serde={version="1",features=["derive"]}
 axum="0.7"
 tokio={version="1",features=["full"]}

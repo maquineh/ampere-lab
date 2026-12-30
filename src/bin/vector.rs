@@ -5,6 +5,9 @@ use serde_json::{json, Value as V};
 use std::io::{self, BufRead};
 #[path = "vector/graph.rs"]
 mod graph;
+#[cfg(feature = "neural")]
+#[path = "vector/neural.rs"]
+mod neural;
 #[path = "vector/server.rs"]
 mod server;
 #[path = "vector/text.rs"]
@@ -427,6 +430,28 @@ fn save_if_current(db: &mut Connection, version: i64, index: &Index) -> R<()> {
     Ok(())
 }
 
+fn check_profile(db: &Connection, write: bool) -> R<()> {
+    use rusqlite::OptionalExtension;
+    let existing: Option<String> = db
+        .query_row("select name from encoder07 where singleton=1", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let current = text::profile();
+    if existing.as_deref().is_some_and(|x| x != current)
+        || (existing.is_none()
+            && current != "hash384-v1"
+            && db.query_row("select exists(select 1 from embeddings)", [], |r| {
+                r.get::<_, bool>(0)
+            })?)
+    {
+        return Err("different or unversioned encoder: reindex into a fresh collection".into());
+    }
+    if write && existing.is_none() {
+        db.execute("insert into encoder07 values(1,?)", [current])?;
+    }
+    Ok(())
+}
 struct Engine {
     db: Connection,
     cache: Option<Index>,
@@ -436,6 +461,8 @@ impl Engine {
     fn open(path: String) -> R<Self> {
         let db = Connection::open(path)?;
         db.execute_batch("create table if not exists embeddings(id text primary key,dim integer not null,body text not null);
+ create table if not exists encoder07(singleton integer primary key,name text not null);
+ create table if not exists git_state(singleton integer primary key,rev text not null,files text not null);
  create table if not exists snapshot05(id integer primary key, body blob not null);")?;
         for op in ["insert", "update", "delete"] {
             db.execute_batch(&format!("create trigger if not exists invalidate05_{op} after {op} on embeddings begin delete from snapshot05; end;"))?;
@@ -456,9 +483,18 @@ impl Engine {
             )?));
         }
         if v["op"] == "stats" {
-            return Ok(self.db.query_row("select count(*),coalesce(max(dim),0) from embeddings",[],|r|Ok(json!({"documents":r.get::<_,i64>(0)?,"dimensions":r.get::<_,i64>(1)?,"version":env!("CARGO_PKG_VERSION")})))?);
+            return Ok(self.db.query_row("select count(*),coalesce(max(dim),0) from embeddings",[],|r|Ok(json!({"documents":r.get::<_,i64>(0)?,"dimensions":r.get::<_,i64>(1)?,"encoder":text::profile(),"version":env!("CARGO_PKG_VERSION")})))?);
         }
         let v = text::prepare(v)?;
+        let reserved = |r: &V| r["id"].as_str().is_some_and(|id| id.starts_with("git:"));
+        if (v["op"] == "upsert"
+            && v["items"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(reserved)))
+            || (v["op"] == "delete" && reserved(&v))
+        {
+            return Err("reserved git: prefix".into());
+        }
         let write = matches!(v["op"].as_str(), Some("upsert" | "delete"));
         let tx = self.db.transaction_with_behavior(if write {
             rusqlite::TransactionBehavior::Immediate
@@ -473,6 +509,7 @@ impl Engine {
         if v["op"] == "export" {
             return export(&tx);
         }
+        check_profile(&tx, write)?;
         if !write && v["op"] != "search" {
             return Err("unknown operation".into());
         }
@@ -641,5 +678,19 @@ fn hybrid_filtered() -> R<()> {
     let r = db.run(json!({"op":"search","text":"oracle","vector":[1,0],"filter":{"group":1}}))?;
     assert_eq!(r.as_array().unwrap().len(), 2);
     assert_eq!(r[0]["id"], "z");
+    Ok(())
+}
+#[test]
+fn reject_encoder_mismatch() -> R<()> {
+    let mut engine = Engine::open(":memory:".into())?;
+    engine.run(json!({"op":"upsert","items":[{"id":"a","text":"banco de dados"}]}))?;
+    engine
+        .db
+        .execute("update encoder07 set name='another revision'", [])?;
+    assert!(engine.run(json!({"op":"search","text":"banco"})).is_err());
+    assert!(engine
+        .run(json!({"op":"upsert","items":[{"id":"b","text":"banco"}]}))
+        .is_err());
+    assert_eq!(engine.run(json!({"op":"stats"}))?["documents"], 1);
     Ok(())
 }

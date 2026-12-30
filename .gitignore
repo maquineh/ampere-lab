@@ -13,3 +13,8 @@ collections/
 *.class
 
 *.vec
+
+models/
+*.onnx
+*.onnx.data
+.venv-ort-*/
