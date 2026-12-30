@@ -18,3 +18,5 @@ models/
 *.onnx
 *.onnx.data
 .venv-ort-*/
+.venv-intelligence/
+__pycache__/

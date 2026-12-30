@@ -241,6 +241,20 @@ async fn rest(a: App, h: HeaderMap, mut v: V, op: &str) -> Response {
             .into_response(),
     }
 }
+async fn context(State(a): State<App>, h: HeaderMap) -> Result<Json<V>, Code> {
+    if a.policy.is_none() {
+        return Err(Code::FORBIDDEN);
+    }
+    let scope = a.allow(&h, "search").await?.ok_or(Code::FORBIDDEN)?;
+    let rows = a
+        .query(Some(scope.clone()), json!({"op":"git_context"}))
+        .await
+        .map_err(|_| Code::CONFLICT)?;
+    if a.allow(&h, "search").await?.as_ref() != Some(&scope) {
+        return Err(Code::FORBIDDEN);
+    }
+    Ok(Json(json!({"result":rows})))
+}
 async fn metrics(State(a): State<App>, h: HeaderMap) -> Response {
     if let Err(c) = a.allow(&h, "metrics").await {
         return c.into_response();
@@ -475,6 +489,7 @@ pub(super) async fn start() -> R<()> {
             post(|State(a), h: HeaderMap, Json(v): Json<V>| rest(a, h, v, "graphify")),
         )
         .route("/metrics", get(metrics))
+        .route("/gitlab/context", get(context))
         .route("/gitlab/sync", post(sync::endpoint))
         .route("/mcp", post(mcp))
         .route(

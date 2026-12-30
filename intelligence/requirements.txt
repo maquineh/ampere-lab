@@ -1,0 +1,8 @@
+tree-sitter-language-pack==0.13.0
+onnxruntime==1.22.1
+tokenizers==0.21.4
+numpy>=1.26,<3
+starlette==0.52.1
+uvicorn==0.40.0
+httpx==0.28.1
+tree-sitter==0.27.0
