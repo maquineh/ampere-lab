@@ -4,7 +4,7 @@
 *{box-sizing:border-box}body{margin:7vh auto;padding:0 5%;max-width:1140px;background:#0c141b;color:#eef7f8;font:16px system-ui}header,form{display:flex;align-items:center;gap:14px;flex-wrap:wrap}header{justify-content:space-between}small,output{color:#86dec7}h1{font-size:clamp(28px,5vw,52px);letter-spacing:-.04em}input,button,article{padding:16px;border-radius:12px;background:#15232f;color:inherit;border:1px solid #2b4250;font:inherit}input{flex:1;min-width:160px}button{background:#95ecd0;color:#10202a;font-weight:bold;cursor:pointer}section{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));margin:24px 0}article{padding:24px;color:#adc1ca}strong{display:block;margin-top:12px;color:white;font:600 27px system-ui}progress{width:100%;accent-color:#86dec7;margin-top:14px}p{color:#adc1ca;line-height:1.6}
 </style>
 <header><small>AMPERE LAB　 /　 0.8</small><output id="statusLine">Aguardando conexão</output></header>
-<h1>Desempenho e GPU</h1>
+<a style="color:#86dec7" href="/explore/">Mapa de dependências ↗</a><h1>Desempenho e GPU</h1>
 <form><input type="password" aria-label="Token de métricas" placeholder="Token Keycloak com ampere-metrics" autocomplete="off" required><button>Monitorar</button><button type="button" id="stop">Parar</button></form>
 <section></section><p>Atualização a cada 5 segundos. A VRAM e a utilização incluem todos os processos da GPU 0. A latência média considera as consultas desde a inicialização do serviço Rust.</p>
 <script>

@@ -6,7 +6,8 @@ from starlette.responses import JSONResponse, FileResponse
 from starlette.routing import Route
 from starlette.exceptions import HTTPException
 from starlette.concurrency import run_in_threadpool
-from .graph import symbols, expand, rerank
+from .graph import expand, rerank
+from .store import refresh, resolve
 
 core = httpx.Client(base_url="http://127.0.0.1:8080", trust_env=False, timeout=90)
 slots = threading.BoundedSemaphore(2)
@@ -22,7 +23,7 @@ def check(r):
 
 def query(headers, data, op):
     ids = data.get("projects")
-    q = data.get("text")
+    q = "*" if op == "graph" else data.get("text")
     if (
         not isinstance(ids, list)
         or not 1 <= len(ids) <= 12
@@ -47,18 +48,66 @@ def query(headers, data, op):
         total += len(r.content)
         if total > 24 * 1024**2:
             raise HTTPException(413)
-        for n in symbols(i, r.json()["result"]):
+        for n in refresh(headers.get("x-ampere-tenant", ""), i, r.json()["result"]):
             nodes.append(n)
             if len(nodes) > 15000:
                 raise HTTPException(413)
-    if op == "impact":
+    edges = resolve(headers.get("x-ampere-tenant", ""), ids, nodes)
+    if op == "graph":
+        needle = str(data.get("filter", "")).lower()
+        forward, _ = edges
+        chosen = [i for i, n in enumerate(nodes) if needle in n["name"].lower()][:80]
+        selected = set(chosen)
+        for i in chosen:
+            for j in sorted(forward[i]):
+                if len(selected) < 120:
+                    selected.add(j)
+        result = {
+            "total": len(nodes),
+            "nodes": [
+                dict(
+                    {
+                        k: nodes[i][k]
+                        for k in (
+                            "project",
+                            "name",
+                            "path",
+                            "line",
+                            "sha",
+                            "routes",
+                            "calls",
+                        )
+                    },
+                    id=i,
+                )
+                for i in sorted(selected)
+            ],
+            "edges": [
+                dict(
+                    source=i,
+                    target=j,
+                    kind=(
+                        "HTTP"
+                        if set(nodes[i]["calls"]).intersection(nodes[j]["routes"])
+                        else "symbol"
+                    ),
+                )
+                for i in sorted(selected)
+                for j in sorted(forward[i])
+                if j in selected
+            ][:600],
+        }
+    elif op == "impact":
         seeds = [
             i
             for i, n in enumerate(nodes)
             if n["name"] == q.strip()
             and data.get("project", n["project"]) == n["project"]
         ]
-        result = {"matches": len(seeds), "sources": expand(nodes, seeds, True)}
+        result = {
+            "matches": len(seeds),
+            "sources": expand(nodes, seeds, True, edges=edges),
+        }
     else:
         hits = check(
             core.post("/search", headers=headers, json=dict(projects=ids, text=q, k=32))
@@ -80,7 +129,9 @@ def query(headers, data, op):
             seeds.extend(
                 sorted(matches, key=lambda i: nodes[i]["end"] - nodes[i]["line"])[:2]
             )
-        candidates = expand(nodes, list(dict.fromkeys(seeds))[:12], limit=24)
+        candidates = expand(
+            nodes, list(dict.fromkeys(seeds))[:12], limit=24, edges=edges
+        )
         sources = rerank(q, candidates)[:6]
         result = {
             "sources": sources,
@@ -222,6 +273,12 @@ app = Starlette(
     ]
     + [
         Route("/" + op, endpoint, methods=["POST"])
-        for op in ("ask", "impact", "rank", "push")
+        for op in ("ask", "impact", "rank", "push", "graph")
     ]
 )
+
+from starlette.staticfiles import StaticFiles
+
+ui = Path(__file__).parent / "ui" / "dist"
+if ui.is_dir():
+    app.mount("/explore", StaticFiles(directory=ui, html=True))

@@ -6,18 +6,23 @@ use cudarc::driver::*;
 const MAX_ROWS: usize = 2_000_000;
 const MAX_K: usize = 32;
 
+// Match VRAM classes, including cards reporting slightly less than nominal size.
+fn profile_budget(total: usize, neural: bool) -> usize {
+    let (cap, reserve) = if total >= 23 << 30 { (18, 2) } else { (8, 1) };
+    ((cap - if neural { 2 } else { 0 }) << 30).min(total.saturating_sub(reserve << 30))
+}
+
 // Includes the FP16 base and query, FP32 scores, candidate IDs, and both
 // stages of ranking scratch. All operands are bounded before multiplication.
-fn page_capacity(rows: usize, d: usize, free: usize) -> LabResult<usize> {
+fn page_capacity(rows: usize, d: usize, free: usize, total: usize) -> LabResult<usize> {
     if rows == 0 || !(8..=8192).contains(&d) || d % 8 != 0 {
         return Err("GPU requires nonempty rows of dimension 8..8192 divisible by 8".into());
     }
-    let cap = if std::env::var("AMPERE_ONNX_DEVICE").as_deref() == Ok("cuda") {
-        6usize
-    } else {
-        8
-    };
-    let budget = free.saturating_sub(1 << 30).min(cap << 30);
+    let neural = std::env::var("AMPERE_ONNX_DEVICE").as_deref() == Ok("cuda");
+    let reserve = if total >= 23 << 30 { 2 } else { 1 };
+    let budget = free
+        .saturating_sub(reserve << 30)
+        .min(profile_budget(total, neural));
     let bytes = |n: usize| 2 * n * d + 2 * d + 8 * n + 8 * MAX_K.min(n) * (1 + n.div_ceil(2048));
     let (mut lo, mut hi) = (0, rows.min(MAX_ROWS));
     while lo < hi {
@@ -45,9 +50,10 @@ pub struct PagedTensorIndex {
 
 impl PagedTensorIndex {
     pub fn new(rows: usize, d: usize, device: usize) -> LabResult<Self> {
-        page_capacity(rows, d, usize::MAX)?;
+        page_capacity(rows, d, usize::MAX, 10 << 30)?;
         let (dev, handles) = TensorIndex::device(device, 1)?;
-        let n = page_capacity(rows, d, cudarc::driver::result::mem_get_info()?.0)?;
+        let (free, total) = cudarc::driver::result::mem_get_info()?;
+        let n = page_capacity(rows, d, free, total)?;
         let selection = dev.alloc_zeros(n)?;
         let base = dev.alloc_zeros(n * d)?;
         let index = TensorIndex::with_base(dev, handles, base, n, d, MAX_K.min(n), 1)?;
@@ -162,13 +168,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gpu_profiles() {
+        assert_eq!(profile_budget(10 << 30, true), 6 << 30);
+        assert_eq!(profile_budget(24 << 30, true), 16 << 30);
+        assert_eq!(profile_budget(24 << 30, false), 18 << 30);
+        assert!(page_capacity(100, 8, 2 << 30, 24 << 30).is_err());
+    }
+    #[test]
     fn page_budget() {
+        let small = |r, d, f| page_capacity(r, d, f, 10 << 30);
         let reserve = 1usize << 30;
-        assert!(page_capacity(1, 8, reserve + 55).is_err());
-        assert_eq!(page_capacity(100, 8, reserve + 56).unwrap(), 1);
-        assert_eq!(page_capacity(100, 8, reserve + 4016).unwrap(), 100);
-        assert_eq!(page_capacity(usize::MAX, 8, usize::MAX).unwrap(), MAX_ROWS);
-        assert!(page_capacity(usize::MAX, 8192, usize::MAX).unwrap() < 524288);
+        assert!(small(1, 8, reserve + 55).is_err());
+        assert_eq!(small(100, 8, reserve + 56).unwrap(), 1);
+        assert_eq!(small(100, 8, reserve + 4016).unwrap(), 100);
+        assert_eq!(small(usize::MAX, 8, usize::MAX).unwrap(), MAX_ROWS);
+        assert!(small(usize::MAX, 8192, usize::MAX).unwrap() < 524288);
     }
 }
 
