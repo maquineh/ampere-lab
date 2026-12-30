@@ -1,0 +1,10 @@
+**
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!db/
+!db/vector.proto
+!examples/
+!examples/**
+!src/
+!src/**

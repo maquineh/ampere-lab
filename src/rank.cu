@@ -1,7 +1,7 @@
 // First pass reads dense scores, second pass merges sorted tile winners.
 // Order is descending by score, then ascending by original row.
 extern "C" __global__ void rank_rows(const float *scores, const int *ids,
-    float *values, int *indices, int n, int k, int merge) {
+    float *values, int *indices, int n, int k, int merge, const unsigned char *mask, int masked) {
     int t=threadIdx.x, row=blockIdx.y, tile=blockIdx.x;
     int start=merge?0:tile*2048, end=merge?n:min(n,start+2048);
     int dst=(row*gridDim.x+tile)*k;
@@ -13,6 +13,7 @@ extern "C" __global__ void rank_rows(const float *scores, const int *ids,
         float best=-1.e30f;
         int winner=2147483647;
         for(int j=start+t;j<end;j+=256){
+            if(!merge && masked && !mask[j]) continue;
             float x=scores[row*n+j];
             int i=merge?ids[row*n+j]:j;
             if(i==2147483647 || x>last || (x==last && i<=previous)) continue;

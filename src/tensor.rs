@@ -20,6 +20,7 @@ pub struct TensorIndex {
     lanes: Vec<Lane>,
     dev: Arc<CudaDevice>,
     base: CudaSlice<u16>,
+    mask: CudaSlice<u8>,
     n: usize,
     d: usize,
     k: usize,
@@ -40,7 +41,7 @@ fn plan(n: usize, d: usize, k: usize, b: usize, free: usize) -> LabResult<usize>
     }
     let budget = free.saturating_sub(1 << 30).min(8usize << 30);
     let per = 2 * d + 4 * n + 8 * k * (1 + n.div_ceil(2048));
-    let cap = b.min(budget.saturating_sub(2 * n * d) / (2 * per));
+    let cap = b.min(budget.saturating_sub(2 * n * d + n) / (2 * per));
     if cap == 0 {
         return Err("insufficient VRAM including 1 GiB margin".into());
     }
@@ -93,6 +94,7 @@ impl TensorIndex {
             n as f64 * d as f64 / 524288.
         );
         Ok(Self {
+            mask: dev.alloc_zeros(n)?,
             lanes,
             dev,
             base,
@@ -105,7 +107,32 @@ impl TensorIndex {
     }
     /// Flat query-major (row id, approximate cosine) results, k entries per query.
     pub fn search(&mut self, queries: &[f32]) -> LabResult<Vec<(usize, f32)>> {
-        let (d, n, k, tiles) = (self.d, self.n, self.k, self.tiles);
+        self.run(queries, self.k, None)
+    }
+    pub fn filtered(&mut self, q: &[f32], k: usize, mask: &[u8]) -> LabResult<Vec<(usize, f32)>> {
+        if mask.len() != self.n
+            || q.len() != self.d
+            || k == 0
+            || k > self.k
+            || mask.iter().filter(|&&m| m != 0).count() < k
+        {
+            return Err("invalid mask or k".into());
+        }
+        self.run(q, k, Some(mask))
+    }
+    fn run(
+        &mut self,
+        queries: &[f32],
+        k: usize,
+        mask: Option<&[u8]>,
+    ) -> LabResult<Vec<(usize, f32)>> {
+        let (d, n, tiles) = (self.d, self.n, self.tiles);
+        if let Some(m) = mask {
+            for lane in &self.lanes {
+                self.dev.wait_for(&lane.stream)?;
+            }
+            self.dev.htod_sync_copy_into(m, &mut self.mask)?;
+        }
         if queries.len() % d != 0 {
             return Err("incomplete query".into());
         }
@@ -171,6 +198,8 @@ impl TensorIndex {
                             n as i32,
                             k as i32,
                             0i32,
+                            &self.mask,
+                            mask.is_some() as i32,
                         ),
                     )?;
                     f.launch_on_stream(
@@ -184,6 +213,8 @@ impl TensorIndex {
                             (tiles * k) as i32,
                             k as i32,
                             1i32,
+                            &self.mask,
+                            mask.is_some() as i32,
                         ),
                     )?;
                 }
@@ -207,7 +238,7 @@ fn compile_rank() {
 fn limits() {
     assert!(plan(100, 7, 1, 1, usize::MAX).is_err());
     assert!(plan(10, 8, 11, 2, usize::MAX).is_err());
-    assert_eq!(plan(10, 8, 2, 32, (1 << 30) + 160 + 176).unwrap(), 1);
+    assert_eq!(plan(10, 8, 2, 32, (1 << 30) + 170 + 176).unwrap(), 1);
     assert!(plan(10, 8, 2, 32, 1 << 30).is_err());
 }
 #[test]
