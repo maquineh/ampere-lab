@@ -20,3 +20,5 @@ models/
 .venv-ort-*/
 .venv-intelligence/
 __pycache__/
+ampere-review.json
+.venv-mcp/

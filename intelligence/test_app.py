@@ -18,6 +18,12 @@ def row(i):
 
 class Checks(unittest.TestCase):
     def setUp(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                AMPERE_GRAPH_DIR=self.enterContext(tempfile.TemporaryDirectory()),
+            )
+        )
         self.calls = []
         self.revoked = False
 

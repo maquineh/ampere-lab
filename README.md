@@ -1,4 +1,6 @@
-# Ampere Lab 0.8 · RTX 3080 10 GB
+# Ampere Lab 0.9 · RTX 3080 10 GB
+
+**[v0.9 · Grafo persistente, HTTP, MCP, Merge Requests, SonarQube, Vue 3, GPU e benchmark](V09.md)**
 
 **[v0.8 · GraphRAG, impacto entre projetos, reranking ONNX, Ollama, webhooks e painel de GPU](V08.md)**
 

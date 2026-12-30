@@ -1,0 +1,17 @@
+{
+  "ampere_stdio_flat": {
+    "p50_ms": 0.39,
+    "p95_ms": 0.484,
+    "recall10": 1.0
+  },
+  "faiss_flat_ip": {
+    "p50_ms": 0.0201,
+    "p95_ms": 0.0249,
+    "recall10": 1.0
+  },
+  "qdrant_local": {
+    "p50_ms": 0.2229,
+    "p95_ms": 0.3024,
+    "recall10": 1.0
+  }
+}

@@ -66,10 +66,12 @@ def graph(nodes):
     names = defaultdict(list)
     for i, n in enumerate(nodes):
         names[n["name"]].append(i)
+        for route in n.get("routes", []):
+            names[route].append(i)
     forward = defaultdict(set)
     back = defaultdict(set)
     for i, n in enumerate(nodes):
-        for ref in sorted(n["refs"]):
+        for ref in sorted(set(n["refs"]).union(n.get("calls", []))):
             if len(names.get(ref, ())) > 16:
                 continue
             for j in names.get(ref, ()):
@@ -78,8 +80,8 @@ def graph(nodes):
     return forward, back
 
 
-def expand(nodes, seeds, impact=False, limit=40):
-    forward, back = graph(nodes)
+def expand(nodes, seeds, impact=False, limit=40, edges=None):
+    forward, back = edges or graph(nodes)
     seen = {}
     queue = [(i, None, 0) for i in seeds]
     for i, parent, depth in queue:
