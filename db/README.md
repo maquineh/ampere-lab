@@ -1,4 +1,6 @@
-# Ampere Lab 0.5 — servidor vetorial
+# Ampere Lab 0.6 — servidor vetorial
+
+Veja [configuração multi-tenant, GitLab e busca por texto](../V06.md). As instruções de coleção única abaixo pressupõem AMPERE_PROJECTS ausente.
 
 O serviço usa Rust, Axum, Tonic e SQLite. Execute na raiz com Rust 1.98 e as ferramentas C++ do sistema. O build inclui protoc. Python é opcional para testes e utilitários. Antes de migrar uma base existente, pare os processos e faça backup do SQLite.
 

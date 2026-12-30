@@ -1,0 +1,7 @@
+services:
+  ampere:
+    environment:
+      AMPERE_ROOT: /data/collections
+      AMPERE_PROJECTS: ${AMPERE_PROJECTS:?tenant and project map required}
+      GITLAB_API: ${GITLAB_API:?GitLab HTTPS API base required}
+      GITLAB_READ_TOKEN: ${GITLAB_READ_TOKEN:?read-only service credential required}

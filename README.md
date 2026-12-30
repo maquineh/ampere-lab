@@ -1,4 +1,8 @@
-# Ampere Lab 0.5 · RTX 3080 10 GB
+# Ampere Lab 0.6 · RTX 3080 10 GB
+
+[Guia da v0.6](V06.md) · [Painel Vue](dashboard/) · [SDKs](sdk/) · [Replicação RustFS](ops/)
+
+A v0.6 acrescenta escopo por tenant e projeto GitLab, embeddings locais, busca híbrida BM25 + cosseno e importação do Graphify. O modo anterior de coleção única continua disponível. Para ativar isolamento, configure AMPERE_PROJECTS antes de iniciar o serviço.
 
 Local vector database with a Rust search engine, SQLite persistence, native REST/gRPC, HNSW, MCP, Keycloak, Prometheus and optional CUDA ranking. See [setup, protocol and benchmark](db/README.md).
 

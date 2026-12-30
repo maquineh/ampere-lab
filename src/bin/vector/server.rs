@@ -19,7 +19,10 @@ mod pb {
     tonic::include_proto!("ampere");
 }
 use pb::database_server::{Database, DatabaseServer};
-type Job = (V, oneshot::Sender<Result<V, String>>);
+#[path = "scope.rs"]
+mod scope;
+use scope::Policy;
+type Job = (Option<String>, V, oneshot::Sender<Result<V, String>>);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 static DENIED: AtomicU64 = AtomicU64::new(0);
@@ -33,11 +36,12 @@ struct Auth {
 }
 #[derive(Clone)]
 struct App {
+    policy: Option<Arc<Policy>>,
     workers: Arc<Vec<mpsc::Sender<Job>>>,
     auth: Option<Arc<Auth>>,
 }
 impl Auth {
-    async fn check(&self, bearer: &str, role: &str) -> Result<(), Code> {
+    async fn check(&self, bearer: &str, role: &str) -> Result<V, Code> {
         let token = bearer.strip_prefix("Bearer ").ok_or(Code::UNAUTHORIZED)?;
         let header = decode_header(token).map_err(|_| Code::UNAUTHORIZED)?;
         if header.alg != Algorithm::RS256 {
@@ -87,26 +91,36 @@ impl Auth {
         {
             return Err(Code::FORBIDDEN);
         }
-        Ok(())
+        Ok(claims)
     }
 }
 impl App {
-    async fn allow(&self, b: &str, op: &str) -> Result<(), Code> {
+    async fn allow(&self, h: &HeaderMap, op: &str) -> Result<Option<String>, Code> {
         let role = match op {
-            "search" => "ampere-read",
+            "search" | "stats" | "embed" => "ampere-read",
             "metrics" => "ampere-metrics",
-            "upsert" | "delete" => "ampere-write",
+            "graphify" | "upsert" | "delete" => "ampere-write",
             _ => return Err(Code::BAD_REQUEST),
         };
         if let Some(a) = &self.auth {
-            if let Err(e) = a.check(b, role).await {
-                DENIED.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
+            let result = async {
+                let claims = a.check(bearer(h), role).await?;
+                if let Some(p) = &self.policy {
+                    if op != "metrics" {
+                        return p.file(h, &claims, op).await.map(Some);
+                    }
+                }
+                Ok(None)
             }
+            .await;
+            if result.is_err() {
+                DENIED.fetch_add(1, Ordering::Relaxed);
+            }
+            return result;
         }
-        Ok(())
+        Ok(None)
     }
-    async fn query(&self, v: V) -> Result<V, String> {
+    async fn query(&self, scope: Option<String>, v: V) -> Result<V, String> {
         let start = Instant::now();
         REQUESTS.fetch_add(1, Ordering::Relaxed);
         let (send, recv) = oneshot::channel();
@@ -115,7 +129,7 @@ impl App {
         } else {
             0
         };
-        let result = if self.workers[slot].try_send((v, send)).is_err() {
+        let result = if self.workers[slot].try_send((scope, v, send)).is_err() {
             Err("busy".into())
         } else {
             recv.await.unwrap_or(Err("worker stopped".into()))
@@ -133,14 +147,15 @@ fn bearer(h: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 async fn rest(a: App, h: HeaderMap, mut v: V, op: &str) -> Response {
-    if let Err(c) = a.allow(bearer(&h), op).await {
-        return c.into_response();
-    }
+    let scope = match a.allow(&h, op).await {
+        Ok(p) => p,
+        Err(c) => return c.into_response(),
+    };
     if !v.is_object() {
         return Code::BAD_REQUEST.into_response();
     }
     v["op"] = json!(op);
-    match a.query(v).await {
+    match a.query(scope, v).await {
         Ok(r) => Json(json!({"result":r})).into_response(),
         Err(e) => (
             if e == "busy" {
@@ -154,7 +169,7 @@ async fn rest(a: App, h: HeaderMap, mut v: V, op: &str) -> Response {
     }
 }
 async fn metrics(State(a): State<App>, h: HeaderMap) -> Response {
-    if let Err(c) = a.allow(bearer(&h), "metrics").await {
+    if let Err(c) = a.allow(&h, "metrics").await {
         return c.into_response();
     }
     let mut s = String::new();
@@ -177,9 +192,10 @@ async fn mcp(State(a): State<App>, h: HeaderMap, Json(v): Json<V>) -> Response {
     if h.contains_key("origin") {
         return Code::FORBIDDEN.into_response();
     }
-    if let Err(c) = a.allow(bearer(&h), "search").await {
-        return c.into_response();
-    }
+    let scope = match a.allow(&h, "search").await {
+        Ok(p) => p,
+        Err(c) => return c.into_response(),
+    };
     let id = &v["id"];
     let err = |code: i32, msg: &str| {
         Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}})).into_response()
@@ -194,7 +210,7 @@ async fn mcp(State(a): State<App>, h: HeaderMap, Json(v): Json<V>) -> Response {
         Some("notifications/initialized") => return Code::ACCEPTED.into_response(),
         Some("ping") => json!({}),
         Some("tools/list") => {
-            json!({"tools":[{"name":"vector_search","description":"Search normalized embeddings by cosine similarity","inputSchema":{"type":"object","required":["vector"],"properties":{"vector":{"type":"array","items":{"type":"number"}},"mode":{"type":"string"},"filter":{"type":"object"},"k":{"type":"integer"},"ef":{"type":"integer"},"probes":{"type":"integer"}}}}]})
+            json!({"tools":[{"name":"vector_search","description":"Search normalized embeddings by cosine similarity","inputSchema":{"type":"object","anyOf":[{"required":["vector"]},{"required":["text"]}],"properties":{"text":{"type":"string"},"vector":{"type":"array","items":{"type":"number"}},"mode":{"type":"string"},"filter":{"type":"object"},"k":{"type":"integer"},"ef":{"type":"integer"},"probes":{"type":"integer"}}}}]})
         }
         Some("tools/call") => {
             let mut args = v["params"]["arguments"].clone();
@@ -202,7 +218,7 @@ async fn mcp(State(a): State<App>, h: HeaderMap, Json(v): Json<V>) -> Response {
                 return err(-32602, "Invalid tool arguments");
             }
             args["op"] = json!("search");
-            let (text, bad) = match a.query(args).await {
+            let (text, bad) = match a.query(scope, args).await {
                 Ok(r) => (r.to_string(), false),
                 Err(e) => (e, true),
             };
@@ -246,16 +262,12 @@ impl Database for App {
         &self,
         req: tonic::Request<Struct>,
     ) -> Result<tonic::Response<Struct>, tonic::Status> {
-        let token = req
-            .metadata()
-            .get("authorization")
-            .and_then(|x| x.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
+        let headers = req.metadata().clone().into_headers();
         let v = from_pb(Value {
             kind: Some(Kind::StructValue(req.into_inner())),
         });
-        self.allow(&token, v["op"].as_str().unwrap_or(""))
+        let scope = self
+            .allow(&headers, v["op"].as_str().unwrap_or(""))
             .await
             .map_err(|c| match c {
                 Code::UNAUTHORIZED => tonic::Status::unauthenticated("token"),
@@ -264,7 +276,7 @@ impl Database for App {
                 _ => tonic::Status::invalid_argument("operation"),
             })?;
         let result = self
-            .query(v)
+            .query(scope, v)
             .await
             .map_err(tonic::Status::invalid_argument)?;
         Ok(tonic::Response::new(Struct {
@@ -315,33 +327,63 @@ pub(super) async fn start() -> R<()> {
     if !(1..=8).contains(&count) || path == ":memory:" && count != 1 {
         return Err("invalid worker count".into());
     }
+    let policy = Policy::load(bind, auth.is_some())?;
     let mut workers = vec![];
     for _ in 0..count {
         let (tx, mut rx) = mpsc::channel::<Job>(16);
         let path = path.clone();
         let (ready, wait) = oneshot::channel();
+        let scoped = policy.is_some();
         std::thread::spawn(move || {
-            let mut engine = match Engine::open(path) {
-                Ok(e) => e,
-                Err(e) => {
-                    let _ = ready.send(Err(e.to_string()));
-                    return;
+            let mut current = None;
+            if !scoped {
+                match Engine::open(path.clone()) {
+                    Ok(e) => current = Some((path.clone(), e)),
+                    Err(e) => {
+                        let _ = ready.send(Err(e.to_string()));
+                        return;
+                    }
                 }
-            };
+            }
             let _ = ready.send(Ok(()));
-            while let Some((v, reply)) = rx.blocking_recv() {
-                let _ = reply.send(engine.run(v).map_err(|e| e.to_string()));
+            while let Some((scope, v, reply)) = rx.blocking_recv() {
+                let result = (|| -> R<V> {
+                    let file = if scoped {
+                        scope.ok_or("project required")?
+                    } else {
+                        path.clone()
+                    };
+                    if current.as_ref().is_none_or(|(name, _)| *name != file) {
+                        drop(current.take());
+                        current = Some((file.clone(), Engine::open(file)?));
+                    }
+                    current.as_mut().unwrap().1.run(v)
+                })();
+                let _ = reply.send(result.map_err(|e| e.to_string()));
             }
         });
         wait.await??;
         workers.push(tx);
     }
     let app = App {
+        policy,
         workers: Arc::new(workers),
         auth,
     };
     let http = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route(
+            "/stats",
+            get(|State(a), h: HeaderMap| rest(a, h, json!({}), "stats")),
+        )
+        .route(
+            "/embed",
+            post(|State(a), h: HeaderMap, Json(v): Json<V>| rest(a, h, v, "embed")),
+        )
+        .route(
+            "/graphify",
+            post(|State(a), h: HeaderMap, Json(v): Json<V>| rest(a, h, v, "graphify")),
+        )
         .route("/metrics", get(metrics))
         .route("/mcp", post(mcp))
         .route(

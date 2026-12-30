@@ -1,0 +1,1 @@
+{"compilerOptions":{"target":"es2022","moduleResolution":"bundler","module":"esnext","noEmit":true,"skipLibCheck":true},"include":["src","../sdk/ampere.ts"]}

@@ -7,6 +7,8 @@ use std::io::{self, BufRead};
 mod graph;
 #[path = "vector/server.rs"]
 mod server;
+#[path = "vector/text.rs"]
+mod text;
 use graph::Graph;
 use std::sync::atomic::{AtomicU64, Ordering};
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -205,7 +207,10 @@ impl Index {
             .get("mode")
             .map_or(Some("ivf"), V::as_str)
             .ok_or("invalid mode")?;
-        if !matches!(mode, "flat" | "ivf" | "pq" | "rerank" | "gpu" | "hnsw") {
+        if !matches!(
+            mode,
+            "flat" | "ivf" | "pq" | "rerank" | "gpu" | "hnsw" | "hybrid"
+        ) {
             return Err("unknown mode".into());
         }
         let filter = v.get("filter").cloned().unwrap_or(json!({}));
@@ -220,7 +225,7 @@ impl Index {
             .map(|i| (dist(&q, &self.centers[i]), i))
             .collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if mode != "flat" {
+        if mode != "flat" && mode != "hybrid" {
             order.truncate(probes)
         }
         let mut lut = vec![];
@@ -294,6 +299,13 @@ impl Index {
                 };
                 scores.push((i, score));
             }
+        }
+        if mode == "hybrid" {
+            text::fuse(
+                &self.rows,
+                v["text"].as_str().ok_or("missing text")?,
+                &mut scores,
+            );
         }
         scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         if mode == "rerank" {
@@ -435,6 +447,18 @@ impl Engine {
         })
     }
     fn run(&mut self, v: V) -> R<V> {
+        if v["op"] == "embed" {
+            return Ok(json!(text::embed(
+                v["text"]
+                    .as_str()
+                    .filter(|s| s.len() <= 65536)
+                    .ok_or("invalid text")?
+            )?));
+        }
+        if v["op"] == "stats" {
+            return Ok(self.db.query_row("select count(*),coalesce(max(dim),0) from embeddings",[],|r|Ok(json!({"documents":r.get::<_,i64>(0)?,"dimensions":r.get::<_,i64>(1)?,"version":env!("CARGO_PKG_VERSION")})))?);
+        }
+        let v = text::prepare(v)?;
         let write = matches!(v["op"].as_str(), Some("upsert" | "delete"));
         let tx = self.db.transaction_with_behavior(if write {
             rusqlite::TransactionBehavior::Immediate
@@ -500,6 +524,7 @@ impl Engine {
     }
 }
 fn main() -> R<()> {
+    text::init()?;
     let path = std::env::args().nth(1).unwrap_or("ampere.sqlite".into());
     if path == "--serve" {
         return server::start();
@@ -607,4 +632,14 @@ mod tests {
         assert_eq!(e.run(q)?, json!([]));
         Ok(())
     }
+}
+
+#[test]
+fn hybrid_filtered() -> R<()> {
+    let mut db = Engine::open(":memory:".into())?;
+    db.run(json!({"op":"upsert","items":[{"id":"z","text":"oracle erro","vector":[1,0],"metadata":{"group":1}},{"id":"a","text":"redis","vector":[1,0],"metadata":{"group":1}},{"id":"b","text":"oracle","vector":[1,0],"metadata":{"group":2}}]}))?;
+    let r = db.run(json!({"op":"search","text":"oracle","vector":[1,0],"filter":{"group":1}}))?;
+    assert_eq!(r.as_array().unwrap().len(), 2);
+    assert_eq!(r[0]["id"], "z");
+    Ok(())
 }
