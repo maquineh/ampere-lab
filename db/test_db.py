@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -34,6 +35,66 @@ class TestDatabase(unittest.TestCase):
                     w.call(op='search', vector=[0, 0])
             finally:
                 w.close()
+
+    def check_snapshot(self, mode, journal):
+        axis = [1] + [0] * 7
+        other = [0, 1] + [0] * 6
+
+        def item(key, vec, group):
+            return dict(id=key, vector=vec, metadata={'group': group, 'active': True})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'index.sqlite'
+            with sqlite3.connect(path) as setup:
+                self.assertEqual(setup.execute(f'PRAGMA journal_mode={journal}').fetchone()[0], journal)
+            setup.close()
+            w = Worker(path)
+            try:
+                def search(group='x', k=5, probes=64, method=mode):
+                    hits = w.call(op='search', mode=method, vector=axis, k=k, probes=probes,
+                                  filter={'group': group, 'active': True})
+                    return [r['id'] for r in hits]
+
+                w.call(op='upsert', items=[item('a', axis, 'y'), item('b', other, 'x'),
+                                           item('c', [-1] + [0] * 7, 'x'), item('d', axis, 'x')])
+                self.assertEqual(search(k=1), ['d'])
+                self.assertEqual(search('y'), ['a'])
+                self.assertEqual(search(), ['d', 'b', 'c'])
+                self.assertEqual(search('absent'), [])
+                self.assertEqual(search(probes=1), search(probes=1, method='ivf'))
+                with self.assertRaises(ValueError):
+                    w.call(op='upsert', items=[item('d', other, 'y'), item('bad', [1], 'x')])
+                self.assertEqual(search(k=1), ['d'])
+                w.call(op='delete', id='d')
+                self.assertEqual(search(), ['b', 'c'])
+                with sqlite3.connect(path) as external:
+                    external.execute('UPDATE embeddings SET body=? WHERE id=?',
+                                     (json.dumps(item('c', axis, 'x')), 'c'))
+                    self.assertEqual(search(), ['b', 'c'])
+                    external.commit()
+                external.close()
+                self.assertEqual(search(), ['c', 'b'])
+                w.call(op='upsert', items=[item('c', other, 'y')])
+                self.assertEqual(search(), ['b'])
+                for key in ('a', 'b', 'c'):
+                    w.call(op='delete', id=key)
+                self.assertEqual(search(), [])
+                wide = axis + [0] * 8
+                w.call(op='upsert', items=[item('new', wide, 'x')])
+                self.assertEqual(w.call(op='search', mode=mode, vector=wide)[0]['id'], 'new')
+            finally:
+                w.close()
+
+    def test_sqlite_snapshots_and_filters(self):
+        for journal in ('delete', 'wal'):
+            with self.subTest(journal=journal):
+                self.check_snapshot('ivf', journal)
+
+    @unittest.skipUnless(os.getenv('AMPERE_TEST_GPU') == '1', 'requires a CUDA device')
+    def test_gpu_snapshots_and_filters(self):
+        for journal in ('delete', 'wal'):
+            with self.subTest(journal=journal):
+                self.check_snapshot('gpu', journal)
 
     def test_transports(self):
         api = subprocess.Popen([sys.executable, str(Path(__file__).with_name('service.py'))],

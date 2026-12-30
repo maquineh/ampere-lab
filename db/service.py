@@ -14,9 +14,11 @@ from google.protobuf.json_format import MessageToDict
 
 
 class Worker:
-    def __init__(self, path):
-        binary = Path(__file__).resolve().parents[1] / 'target/release/vector'
-        self.proc = subprocess.Popen([str(binary) + ('.exe' if os.name == 'nt' else ''), str(path)],
+    def __init__(self, path, binary=None):
+        if binary is None:
+            name = 'vector.exe' if os.name == 'nt' else 'vector'
+            binary = Path(__file__).resolve().parents[1] / 'target' / 'release' / name
+        self.proc = subprocess.Popen([str(binary), str(path)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, encoding='utf8')
         self.lock = threading.Lock()
