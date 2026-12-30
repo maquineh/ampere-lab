@@ -22,6 +22,10 @@ Sem KEYCLOAK_ISSUER o script ativa o modo local sem autenticação, acessível p
 - [Contrato gRPC](db/vector.proto)
 - [Compose com GPU](compose.yaml)
 
+## Busca GPU residente no banco
+
+Com `mode="gpu"`, o processo `vector` mantém a base FP16 e os buffers CUDA para buscas sucessivas no mesmo snapshot do SQLite. Alterar a consulta, o filtro, K ou probes reutiliza a alocação. Se a coleção exceder o orçamento de VRAM, o worker percorre as páginas que contêm candidatos. Consulte o [guia de memória, testes e comparação com FAISS e pgvector](db/README.md).
+
 ## Biblioteca CUDA da v0.3
 
 
