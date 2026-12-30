@@ -1,13 +1,39 @@
-# Ampere Lab 0.5 — guia local
+# Ampere Lab 0.5 — servidor vetorial
 
-Execute na raiz do repositório em um ambiente Python 3.12 isolado. No Windows, database.cmd automatiza a instalação. No Linux use os comandos abaixo.
+O serviço usa Rust, Axum, Tonic e SQLite. Execute na raiz com Rust 1.98 e as ferramentas C++ do sistema. O build inclui protoc. Python é opcional para testes e utilitários. Antes de migrar uma base existente, pare os processos e faça backup do SQLite.
 
-    python -m pip install -r db/requirements.txt
-    cargo build --locked --release --bin vector
-    python db/test_db.py
-    python db/service.py
+## Execução local
 
-O binário vector recebe um caminho SQLite e aceita uma requisição JSON por linha no stdin. O serviço Python gerencia um processo Rust e serializa as chamadas. AMPERE_DB seleciona o arquivo. Há uma coleção por arquivo. Use apenas em ambiente local confiável. Os servidores escutam em loopback sem autenticação ou TLS. Filtros de metadados não controlam permissões.
+No Windows, use database.cmd ou database.cmd --features gpu. No Linux
+
+    AMPERE_LOCAL=1 cargo run --release --locked --bin vector -- --serve
+
+AMPERE_LOCAL=1 permite acesso sem autenticação apenas em loopback. O binário sem --serve mantém o protocolo de uma requisição JSON por linha da v0.4. A variável AMPERE_DB escolhe o arquivo do servidor. Cada arquivo representa uma coleção. Não execute o antigo db/service.py em paralelo. Ele é um adaptador legado sem autenticação.
+
+## Keycloak, Docker NVIDIA e métricas
+
+Use um cliente de API com audiência explícita. Inclua os papéis do realm no access token em realm_access.roles. O servidor exige assinatura RS256, kid, typ Bearer no payload, sub, iss, aud e exp. Valida nbf quando presente e consulta as chaves em KEYCLOAK_ISSUER/protocol/openid-connect/certs. O cache dura cinco minutos. Após rotação de chaves, aguarde a renovação ou reinicie o servidor.
+
+| Papel | Acesso |
+|---|---|
+| ampere-read | Busca REST, gRPC e MCP |
+| ampere-write | Upsert e exclusão REST ou gRPC |
+| ampere-metrics | GET /metrics |
+
+GET /health é público. Papéis são independentes e abrangem a coleção inteira. Filtros de metadados não isolam usuários nem projetos. Não use dados de repositórios com permissões distintas na mesma coleção. Use TLS em um proxy confiável antes de qualquer exposição externa. Os sockets do processo usam HTTP e gRPC sem TLS.
+
+Com driver NVIDIA, Container Toolkit e Compose, configure um issuer HTTPS acessível pelo contêiner. Exemplo PowerShell
+
+~~~powershell
+$env:KEYCLOAK_ISSUER = 'https://keycloak.example.org/realms/lab'
+$env:KEYCLOAK_AUDIENCE = 'ampere-api'
+$env:AMPERE_GPU_ID = '0'
+docker compose up --build
+~~~
+
+O Compose publica as portas somente no host local e grava em volume nomeado. O modo local anônimo é recusado quando o processo escuta fora do loopback. O exemplo [Prometheus](prometheus.yml) pressupõe coleta no host. Ajuste token_url, audiência e segredo para a conta de serviço com ampere-metrics. Os contadores incluem requisições ao motor, falhas, recusas de autorização, tempo acumulado em microssegundos, ampere_gpu_hits_total e ampere_gpu_loads_total.
+
+AMPERE_WORKERS de 1 a 8 controla leitores concorrentes (padrão 1). Cada trabalhador mantém uma cópia em RAM, conexão própria e fila de 16 operações. Escritas e GPU passam pelo primeiro trabalhador. Em modo autenticado envie Authorization com o valor Bearer seguido do access token em HTTP ou nos metadados do gRPC.
 
 ## REST no PowerShell
 
@@ -30,7 +56,15 @@ Contrato em [vector.proto](vector.proto). Use google.protobuf.Struct com o mesmo
 
     grpcurl -plaintext -import-path db -proto vector.proto -d '{"op":"search","mode":"ivf","vector":[0,1,0,0,0,0,0,0],"k":1}' 127.0.0.1:50051 ampere.Database/Execute
 
-Operações disponíveis incluem upsert com items, delete com id, search e export. A resposta contém result. O teste test_db.py executa uma operação REST seguida de consulta gRPC e exclusão REST.
+Operações disponíveis incluem upsert com items, delete com id, e search. Export fica restrito ao processo local via stdin. A resposta contém result.
+
+## MCP
+
+Use POST /mcp com JSON-RPC 2.0, protocolo 2025-06-18 e transporte HTTP sem estado. O endpoint aceita initialize, notifications/initialized, ping, tools/list e tools/call. A ferramenta vector_search é somente leitura. Configure o cliente para enviar o mesmo bearer token. Clientes de navegador com cabeçalho Origin são recusados.
+
+~~~json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vector_search","arguments":{"mode":"hnsw","vector":[1,0,0,0,0,0,0,0],"k":5,"ef":64}}}
+~~~
 
 ## Como escolher a busca
 
@@ -40,17 +74,20 @@ Operações disponíveis incluem upsert com items, delete com id, search e expor
 | ivf | IVF-Flat com produto escalar FP32 em vetores normalizados |
 | pq | IVF-PQ global sem resíduos, até oito subvetores, até 64 centroides por subvetor |
 | rerank | Recalcula em FP32 os 16 × K melhores candidatos PQ |
+| hnsw | Grafo multicamada com M=12, ef de 1 a 4096 (padrão 64). Se o filtro deixar menos de K vizinhos, usa busca exata filtrada |
 | gpu | Seleção de listas na CPU e ranking por TensorIndex FP16 no dispositivo 0 |
 
-K padrão 5, máximo 100. Probes padrão 4, máximo 64. Mais probes examinam mais listas. Filtros seletivos podem devolver menos que K correspondências. Use flat quando precisar de cobertura completa. Para gpu, compile com --features gpu e use dimensões múltiplas de 8, K até 32 e no máximo dois milhões de candidatos. O snapshot do worker é dono do índice CUDA, criado na primeira consulta GPU com candidatos. A seleção IVF e o filtro por igualdade continuam na CPU. Na GPU, a GEMM cobre o intervalo entre o primeiro e o último candidato de cada página visitada. O ranking lê apenas posições elegíveis. Candidatos esparsos podem ampliar o custo da GEMM. Empates em FP16 favorecem a menor posição no snapshot, carregado em ordem de ID SQLite.
+K padrão 5, máximo 100. Probes padrão 4, máximo 64. Mais probes examinam mais listas. Filtros seletivos podem devolver menos que K correspondências. Use flat quando precisar de cobertura completa. Para gpu, compile com --features gpu e use dimensões múltiplas de 8, K até 32 e no máximo dois milhões de candidatos. O worker de GPU reserva uma página FP16 e seus buffers na primeira busca com candidatos. Quando a coleção cabe nessa página, as consultas seguintes reutilizam os vetores, inclusive ao mudar o filtro, K ou probes. Para coleções maiores, só carrega páginas com candidatos e reutiliza a mesma alocação. Revisitar uma página substituída exige outro upload. O staging usa até 1 MiB de entrada FP32 mais a conversão FP16 temporária.
 
-O worker usa um stream para as consultas serializadas. O limite de buffers é o menor entre 8 GiB e a memória livre menos 1 GiB, consultada após criar o módulo e o handle cuBLAS. O cálculo inclui base FP16, consulta, scores FP32, IDs de seleção, buffers de redução e vencedores. Driver, cuBLAS e outros processos também podem usar VRAM. Se nem uma linha couber, a busca devolve erro.
+A GEMM percorre o intervalo entre o primeiro e o último candidato da página. A redução considera apenas os IDs elegíveis antes de escolher o Top-K. Empates favorecem a menor posição no snapshot atual. O planejador conta os buffers CUDA de base, consulta, scores, IDs e reduções. Usa o menor valor entre 8 GiB e a memória livre menos 1 GiB, após inicializar o contexto e a cuBLAS. Se nem uma linha couber, a busca informa o erro.
 
-Quando a coleção cabe em uma página, o upload da base ocorre uma vez por snapshot usado na GPU. Páginas comportam até dois milhões de linhas. Em coleções maiores, apenas uma página permanece residente, e o worker reutiliza a alocação para as demais. Revisitar uma página substituída exige novo upload. O carregamento usa blocos de até 1 MiB de entrada FP32 mais a conversão FP16 temporária. Os índices CPU continuam em RAM.
+Os contadores Prometheus `ampere_gpu_loads_total` e `ampere_gpu_hits_total` medem criações e reutilizações do índice pelo worker. Uma troca de página reutiliza a alocação e pode exigir transferência. Uma gravação efetiva invalida as posições de GPU. Um lote rejeitado por validação, um upsert vazio ou um delete sem correspondência preservam o índice residente. O motor verifica commits externos no início da próxima requisição.
 
-O worker invalida o snapshot após um upsert ou delete efetivo confirmado. Um lote revertido preserva o anterior. A cada busca, uma transação de leitura verifica `PRAGMA data_version` para detectar commits de outras conexões. Ao reconstruir o índice, lê as linhas na mesma transação e libera a leitura antes do treino IVF/PQ. Uma busca em andamento usa o snapshot que abriu.
+## Persistência e custo de escrita
 
-SQLite persiste os documentos originais. A primeira consulta após abrir ou alterar a base reconstrói em RAM os índices com treino determinístico em até 2048 amostras. Use lotes de gravação. Os originais ficam em memória junto dos códigos PQ. A versão é experimental, com custo alto de reconstrução para grandes bases.
+Cada lote atualiza os documentos, as listas IVF, os códigos PQ e as ligações do grafo na mesma transação. A tabela snapshot05 armazena os índices em um blob JSON sem duplicar os vetores. Após reinício o motor recupera esses vetores da tabela embeddings. A primeira carga da v0.4 treina os índices. Escritas externas em embeddings invalidam o snapshot por triggers. PRAGMA data_version sinaliza alterações entre conexões.
+
+A manutenção em memória é incremental. A exclusão compacta IDs internos e a gravação reserializa o snapshot completo. Cargas grandes em relação aos centroides existentes podem provocar novo treino até 64 listas. Prefira lotes. A capacidade é limitada também pela RAM, pelo tamanho máximo de um blob SQLite e pelo tempo de treino.
 
 ## PostgreSQL e pgvector
 
@@ -61,16 +98,21 @@ Prepare um banco de teste com a extensão vector habilitada. Defina DATABASE_URL
 
 Push copia SQLite para ampere_vectors e pull faz o inverso. Ambas sobrescrevem IDs coincidentes e preservam registros ausentes na origem. Exclusões não se propagam. A transferência carrega a coleção inteira em RAM. Use dados homogêneos e uma tabela dedicada.
 
-## Benchmark reproduzível
+## Testes e benchmark
 
-Compile o worker em release e instale as dependências indicadas acima. Para incluir pgvector, configure `DATABASE_URL` para um PostgreSQL de teste com a extensão `vector` habilitada e permissão para criar tabelas temporárias. O script mede FAISS na CPU com uma thread e busca exata e IVF no pgvector.
-
+    cargo test --locked
+    cargo build --release --locked --bin vector
+    python -m pip install -r db/requirements.txt
+    python db/test_native.py
+    python db/test_db.py
     python db/compare.py
 
-Para incluir o worker GPU na RTX 3080, use CUDA Toolkit 12.x com cuBLAS e NVRTC disponíveis no PATH. Execute na raiz do projeto com o ambiente Python ativo.
+O teste nativo precisa das portas 8080 e 50051 livres. Ele gera uma chave temporária e simula o endpoint JWKS localmente. Para testar fisicamente a reutilização da VRAM com CUDA 12, cuBLAS e NVRTC
 
-    cargo build --locked --release --features gpu --bin vector
-    python db/compare.py --gpu --rows 4096 --dim 64 --queries 100
+    cargo test --locked --features gpu --bin vector filtered_reuse -- --ignored
+    cargo build --release --locked --features gpu --bin vector
+
+Use `python db/compare.py --gpu` ou defina `AMPERE_BENCH_GPU=1` para incluir o worker CUDA. `DATABASE_URL` ativa a comparação em tabela temporária com pgvector e suporte a HNSW. Para executar os testes de filtros e transações SQLite também na GPU, defina `AMPERE_TEST_GPU=1` e execute `python db/test_db.py`. O teste de troca de páginas está em `cargo test --locked --features gpu --lib -- --ignored`.
 
 Para medir o efeito da mudança na mesma placa, prepare o binário do commit-base em outro worktree. No PowerShell, use
 
@@ -80,23 +122,20 @@ Para medir o efeito da mudança na mesma placa, prepare o binário do commit-bas
 
 O comparativo usa a mesma base FP32 normalizada e as mesmas consultas para todos os motores. Uma consulta dedicada mede a primeira chamada após o preparo CPU e o treino dos índices. Para o modo GPU, essa chamada inclui a inicialização CUDA e o primeiro upload. P50 e P95 medem as consultas seguintes, uma por vez, até a entrega dos IDs. Recall@10 usa os dez primeiros IDs do produto escalar exato NumPy. Ampere inclui serialização JSON e IPC, pgvector inclui o trajeto até o PostgreSQL e FAISS roda no processo Python. O conjunto padrão usa seed 42, 4096 × 64, 100 consultas medidas e 8 de 64 listas. O treino IVF de cada motor pode produzir listas diferentes.
 
-### Medição da v0.5 em CPU
+### Benchmark da integração em CPU
 
-Uma execução em Linux x86_64, AMD EPYC 9V45, Python 3.12.16, NumPy 2.6.0, FAISS CPU 1.16.1, PostgreSQL 16.2 por TCP local e pgvector 0.6.2. Worker em release, OpenBLAS com uma thread e parâmetros padrão. Tempos em milissegundos.
+Execução em Linux x86_64, AMD EPYC 9V45, Python 3.12.16, NumPy 2.6.0, FAISS CPU 1.16.1, PostgreSQL 16.2 e pgvector 0.6.2 por TCP local. Worker release, OpenBLAS e FAISS com uma thread. HNSW usa M=12 e ef=64. Tempos em milissegundos. A medição física da RTX 3080 segue pendente.
 
 | Método | Primeira consulta | P50 | P95 | Recall@10 |
 |---|---:|---:|---:|---:|
-| Ampere 0.5 flat | 0.965 | 0.337 | 0.430 | 1.000 |
-| Ampere 0.5 ivf | 0.227 | 0.104 | 0.141 | 0.447 |
-| Ampere 0.5 pq | 0.172 | 0.090 | 0.117 | 0.192 |
-| Ampere 0.5 rerank | 0.332 | 0.100 | 0.127 | 0.438 |
-| FAISS CPU IndexFlatIP | 0.066 | 0.017 | 0.019 | 1.000 |
-| FAISS CPU IndexIVFFlat | 0.056 | 0.008 | 0.011 | 0.449 |
-| pgvector exact | 2.140 | 0.444 | 0.772 | 1.000 |
-| pgvector IVF | 0.328 | 0.109 | 0.161 | 0.460 |
-
-A medição física da RTX 3080 está pendente. Para verificar o caminho CUDA, os testes abaixo exercitam reutilização sem reler a base residente, variação de K e candidatos, troca de página, filtros, rollback e alterações SQLite de outra conexão. O primeiro comando pressupõe o binário release compilado com a feature GPU.
-
-    $env:AMPERE_TEST_GPU = "1"
-    python db/test_db.py
-    cargo test --locked --features gpu --lib -- --ignored
+| Ampere 0.5 flat | 0.430 | 0.311 | 0.368 | 1.000 |
+| Ampere 0.5 ivf | 0.309 | 0.086 | 0.137 | 0.447 |
+| Ampere 0.5 pq | 0.132 | 0.074 | 0.111 | 0.192 |
+| Ampere 0.5 rerank | 0.111 | 0.081 | 0.138 | 0.438 |
+| Ampere 0.5 hnsw | 0.258 | 0.175 | 0.237 | 0.834 |
+| FAISS CPU IndexFlatIP | 0.068 | 0.019 | 0.024 | 1.000 |
+| FAISS CPU IndexIVFFlat | 0.043 | 0.008 | 0.010 | 0.449 |
+| FAISS CPU HNSW | 0.340 | 0.029 | 0.085 | 0.886 |
+| pgvector exact | 1.081 | 0.443 | 0.544 | 1.000 |
+| pgvector IVF | 0.497 | 0.159 | 0.194 | 0.458 |
+| pgvector HNSW | 5.463 | 0.309 | 0.551 | 0.919 |

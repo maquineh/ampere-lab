@@ -4,3 +4,4 @@ numpy>=1.26
 faiss-cpu>=1.9
 psycopg[binary]>=3.2
 pgvector>=0.3
+PyJWT[crypto]>=2.10

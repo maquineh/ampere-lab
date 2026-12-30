@@ -15,7 +15,7 @@ from service import Worker
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--gpu', action='store_true', help='measure the CUDA-enabled worker')
+    parser.add_argument('--gpu', action='store_true', default=os.getenv('AMPERE_BENCH_GPU') == '1', help='measure the CUDA-enabled worker')
     parser.add_argument('--baseline-worker', type=Path, help='also measure a v0.4 GPU binary')
     parser.add_argument('--rows', type=int, default=4096)
     parser.add_argument('--dim', type=int, default=64)
@@ -58,9 +58,12 @@ def main():
     def worker_bench(label, binary, modes):
         w = Worker(':memory:', binary)
         try:
-            for start in range(0, len(x), 512):
+            # Seed up to 64² rows so the incremental Ampere index trains the same
+            # number of IVF lists as the FAISS and pgvector indexes.
+            batch = 4096
+            for start in range(0, len(x), batch):
                 items = [dict(id=str(i), vector=x[i].tolist())
-                         for i in range(start, min(start + 512, len(x)))]
+                         for i in range(start, min(start + batch, len(x)))]
                 w.call(op='upsert', items=items)
             # Same CPU index preparation for both versions. First GPU call includes upload.
             w.call(op='search', mode='flat', vector=warm.tolist(), k=k)
@@ -72,7 +75,7 @@ def main():
         finally:
             w.close()
 
-    modes = ['flat', 'ivf', 'pq', 'rerank']
+    modes = ['flat', 'ivf', 'pq', 'rerank', 'hnsw']
     if args.gpu:
         modes.append('gpu')
     worker_bench('Ampere 0.5', None, modes)
@@ -86,6 +89,12 @@ def main():
             idx.nprobe = probes
         idx.add(x)
         measure('FAISS CPU ' + type(idx).__name__, lambda q: idx.search(q[None], k)[1][0])
+
+    hnsw = faiss.IndexHNSWFlat(args.dim, 12, faiss.METRIC_INNER_PRODUCT)
+    hnsw.hnsw.efConstruction = 64
+    hnsw.hnsw.efSearch = 64
+    hnsw.add(x)
+    measure('FAISS CPU HNSW', lambda q: hnsw.search(q[None], k)[1][0])
 
     if 'DATABASE_URL' not in os.environ:
         print('pgvector skipped (set DATABASE_URL)')
@@ -106,10 +115,14 @@ def main():
                 'SELECT id FROM bench ORDER BY v <=> %s LIMIT %s', (q, k))]
 
         measure('pgvector exact', sql)
-        conn.execute(f'CREATE INDEX ON bench USING ivfflat(v vector_cosine_ops) WITH (lists={lists})')
+        conn.execute(f'CREATE INDEX bench_ivf ON bench USING ivfflat(v vector_cosine_ops) WITH (lists={lists})')
         conn.execute(f'SET LOCAL ivfflat.probes={probes}')
         conn.execute('SET LOCAL enable_seqscan=off')
         measure('pgvector IVF', sql)
+        conn.execute('DROP INDEX pg_temp.bench_ivf')
+        conn.execute('CREATE INDEX ON bench USING hnsw(v vector_cosine_ops) WITH (m=12, ef_construction=64)')
+        conn.execute('SET LOCAL hnsw.ef_search=64')
+        measure('pgvector HNSW', sql)
 
 
 if __name__ == '__main__':

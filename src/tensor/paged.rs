@@ -1,5 +1,5 @@
 //! One FP16 page and one lane for the serialized database worker.
-use super::TensorIndex;
+use super::{Selection, TensorIndex};
 use crate::{pack, LabResult};
 use cudarc::driver::*;
 
@@ -124,11 +124,11 @@ impl PagedTensorIndex {
             let count = ids.len().min(k);
             let dev = &self.index.dev;
             let selection = if ids.len() == span {
-                None
+                Selection::All
             } else {
                 let offsets: Vec<_> = ids.iter().map(|i| (i - first) as i32).collect();
                 dev.htod_sync_copy_into(&offsets, &mut self.selection.slice_mut(..offsets.len()))?;
-                Some(self.selection.slice(..offsets.len()))
+                Selection::Ids(self.selection.slice(..offsets.len()))
             };
             let d = self.index.d;
             let offset = (first - start) * d;

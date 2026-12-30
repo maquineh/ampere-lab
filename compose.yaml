@@ -1,0 +1,21 @@
+services:
+  ampere:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:50051:50051"
+    environment:
+      KEYCLOAK_ISSUER: ${KEYCLOAK_ISSUER:?HTTPS realm issuer required}
+      KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE:?API audience required}
+      AMPERE_WORKERS: "2"
+    volumes:
+      - database:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${AMPERE_GPU_ID:-0}"]
+              capabilities: [gpu]
+volumes:
+  database:

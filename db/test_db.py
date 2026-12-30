@@ -27,7 +27,7 @@ class TestDatabase(unittest.TestCase):
                 w.close()
             w = Worker(path)
             try:
-                for mode in ('ivf', 'pq', 'rerank', 'flat'):
+                for mode in ('hnsw', 'ivf', 'pq', 'rerank', 'flat'):
                     self.assertEqual(w.call(op='search', mode=mode, vector=[1, 0])[0]['id'], 'a')
                 w.call(op='upsert', items=[dict(id='a', vector=[-1, 0])])
                 self.assertEqual(w.call(op='search', vector=[1, 0])[0]['id'], 'b')

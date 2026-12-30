@@ -1,10 +1,10 @@
 # Ampere Lab 0.5 · RTX 3080 10 GB
 
-Local vector database with a Rust search engine, SQLite persistence, Python REST/gRPC gateway and optional CUDA ranking. See [setup, protocol and benchmark](db/README.md).
+Local vector database with a Rust search engine, SQLite persistence, native REST/gRPC, HNSW, MCP, Keycloak, Prometheus and optional CUDA ranking. See [setup, protocol and benchmark](db/README.md).
 
 ## Banco vetorial local
 
-No Windows com Python 3.12, Rust e Build Tools C++, execute no PowerShell
+No Windows com Rust e Build Tools C++, execute no PowerShell
 
     .\database.cmd
 
@@ -12,7 +12,11 @@ Para habilitar também a opção de busca GPU com CUDA 12 e cuBLAS
 
     .\database.cmd --features gpu
 
-O script cria um ambiente Python, instala as dependências, compila e inicia os servidores locais. A busca padrão usa IVF-Flat na CPU. O arquivo ampere.sqlite fica no diretório do projeto. Consulte [os exemplos e as limitações](db/README.md) antes de importar dados.
+Sem KEYCLOAK_ISSUER o script ativa o modo local sem autenticação, acessível pelo próprio computador. O servidor usa REST e MCP na porta 8080 e gRPC na 50051. O arquivo ampere.sqlite fica no diretório do projeto. A busca padrão continua sendo IVF-Flat na CPU. Escolha o modo hnsw ou gpu em cada requisição.
+
+- [Servidor Rust, Docker NVIDIA, autenticação, métricas e benchmarks](db/README.md)
+- [Contrato gRPC](db/vector.proto)
+- [Compose com GPU](compose.yaml)
 
 ## Busca GPU residente no banco
 
